@@ -7,6 +7,7 @@ Kafka (Redpanda), PostgreSQL, and Redis, deployed on Kubernetes.
 ## Contents
 
 - [Services](#services)
+- [Frontend](#frontend)
 - [Tech stack](#tech-stack)
 - [Running locally](#running-locally)
 - [API overview](#api-overview)
@@ -33,6 +34,16 @@ Each service is its own Spring Boot app, its own Docker image, its own Kubernete
 Service, in the `banking-system` namespace. Shared code (JWT utilities, security converters) lives
 in `auth-common`, built as a local Maven dependency the other services install before their own
 build.
+
+## Frontend
+
+The client for this backend lives in a separate repo:
+[`01-de/banking-system-frontend`](https://github.com/01-de/banking-system-frontend) (TypeScript),
+deployed at [banking-system-frontend-gamma.vercel.app](https://banking-system-frontend-gamma.vercel.app)
+and hosted on Vercel. It talks to this backend exclusively through `api-gateway`
+(`https://44.215.226.222.nip.io`) — its Vercel origin is one of the two allowed origins in the
+gateway's CORS config (`api-gateway/src/main/resources/application.yaml`), alongside
+`http://localhost:5173` for local frontend development.
 
 ## Tech stack
 
