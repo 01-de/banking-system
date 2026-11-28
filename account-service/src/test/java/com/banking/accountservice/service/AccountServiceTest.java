@@ -186,7 +186,7 @@ class AccountServiceTest {
 
     @Test
     void blockAccount_setsStatusToBlockedAndSaves() {
-        when(accountRepository.findByAccountNumber("123456789012")).thenReturn(Optional.of(account));
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
         when(accountRepository.save(any(Account.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         accountService.blockAccount("123456789012");
@@ -197,7 +197,7 @@ class AccountServiceTest {
 
     @Test
     void deductBalance_subtractsAmountWhenSufficientFundsAndActive() {
-        when(accountRepository.findByAccountNumber("123456789012")).thenReturn(Optional.of(account));
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
         when(accountRepository.save(any(Account.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         accountService.deductBalance("123456789012", new BigDecimal("200.00"));
@@ -208,7 +208,7 @@ class AccountServiceTest {
 
     @Test
     void deductBalance_throwsWhenInsufficientFunds() {
-        when(accountRepository.findByAccountNumber("123456789012")).thenReturn(Optional.of(account));
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
 
         assertThatThrownBy(() -> accountService.deductBalance("123456789012", new BigDecimal("1000.00")))
                 .isInstanceOf(RuntimeException.class)
@@ -220,7 +220,7 @@ class AccountServiceTest {
     @Test
     void deductBalance_throwsWhenAccountNotActive() {
         account.setStatus(AccountStatus.BLOCKED);
-        when(accountRepository.findByAccountNumber("123456789012")).thenReturn(Optional.of(account));
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
 
         assertThatThrownBy(() -> accountService.deductBalance("123456789012", new BigDecimal("100.00")))
                 .isInstanceOf(RuntimeException.class)
@@ -231,7 +231,7 @@ class AccountServiceTest {
 
     @Test
     void creditBalance_addsAmountToBalance() {
-        when(accountRepository.findByAccountNumber("123456789012")).thenReturn(Optional.of(account));
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
         when(accountRepository.save(any(Account.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         accountService.creditBalance("123456789012", new BigDecimal("250.00"));
@@ -242,10 +242,43 @@ class AccountServiceTest {
 
     @Test
     void creditBalance_throwsWhenAccountNotFound() {
-        when(accountRepository.findByAccountNumber("unknown")).thenReturn(Optional.empty());
+        when(accountRepository.findByAccountNumberForUpdate("unknown")).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> accountService.creditBalance("unknown", new BigDecimal("100.00")))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("Account not found");
+    }
+
+    @Test
+    void deductBalance_rejectsNonPositiveAmountWithoutTouchingAccount() {
+        assertThatThrownBy(() -> accountService.deductBalance("123456789012", new BigDecimal("-50.00")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+        assertThatThrownBy(() -> accountService.deductBalance("123456789012", BigDecimal.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        verify(accountRepository, never()).findByAccountNumberForUpdate(any());
+        verify(accountRepository, never()).save(any());
+    }
+
+    @Test
+    void creditBalance_rejectsNonPositiveAmountWithoutTouchingAccount() {
+        assertThatThrownBy(() -> accountService.creditBalance("123456789012", new BigDecimal("-50.00")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+
+        verify(accountRepository, never()).findByAccountNumberForUpdate(any());
+        verify(accountRepository, never()).save(any());
+    }
+
+    @Test
+    void unblockAccount_setsStatusToActiveWhenBlocked() {
+        account.setStatus(AccountStatus.BLOCKED);
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
+
+        accountService.unblockAccount("123456789012");
+
+        assertThat(account.getStatus()).isEqualTo(AccountStatus.ACTIVE);
+        verify(accountRepository).save(account);
     }
 }
