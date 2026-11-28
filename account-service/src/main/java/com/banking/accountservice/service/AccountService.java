@@ -132,12 +132,13 @@ public class AccountService {
         log.info("Credit balance credited from account:{}", accountNumber);
     }
 
-    // Credit the receiver of a completed transfer exactly once. The dedup marker and the credit commit
-    // or roll back together: if the credit fails, the marker is rolled back so a redelivery can retry it.
-    // A duplicate delivery surfaces as DataIntegrityViolationException (primary key on transactionId).
+    // Apply a credit at most once per referenceId: a transfer's transactionId (receiver credit), or a prefixed
+    // reference such as "refund:<txId>" / "payment:<paymentId>" passed to PUT /credit. The dedup marker and the
+    // credit commit or roll back together: if the credit fails, the marker is rolled back so a retry can apply it.
+    // A duplicate surfaces as DataIntegrityViolationException (primary key on the marker) - callers treat it as done.
     @Transactional
-    public void creditForTransaction(String transactionId, String accountNumber, BigDecimal amount) {
-        creditedTransactionRepository.saveAndFlush(new CreditedTransaction(transactionId, null));
+    public void creditForTransaction(String referenceId, String accountNumber, BigDecimal amount) {
+        creditedTransactionRepository.saveAndFlush(new CreditedTransaction(referenceId, null));
         creditBalance(accountNumber, amount);
     }
 

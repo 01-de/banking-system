@@ -196,5 +196,45 @@ class AccountControllerTest {
                 .andExpect(status().isOk());
 
         verify(accountService).creditBalance("123456789012", new BigDecimal("50.00"));
+        verify(accountService, never()).creditForTransaction(any(), any(), any());
+    }
+
+    @Test
+    @WithMockUser(roles = "SERVICE")
+    void creditBalance_withReferenceIdCreditsIdempotently() throws Exception {
+        mockMvc.perform(put("/api/v1/accounts/123456789012/credit")
+                        .param("amount", "50.00")
+                        .param("referenceId", "refund:txn-1"))
+                .andExpect(status().isOk());
+
+        verify(accountService).creditForTransaction("refund:txn-1", "123456789012", new BigDecimal("50.00"));
+        verify(accountService, never()).creditBalance(any(), any());
+    }
+
+    @Test
+    @WithMockUser(roles = "SERVICE")
+    void creditBalance_withAlreadyUsedReferenceIdReturns200WithoutCreditingAgain() throws Exception {
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DataIntegrityViolationException("duplicate key"))
+                .when(accountService).creditForTransaction("refund:txn-1", "123456789012", new BigDecimal("50.00"));
+
+        mockMvc.perform(put("/api/v1/accounts/123456789012/credit")
+                        .param("amount", "50.00")
+                        .param("referenceId", "refund:txn-1"))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .string(org.hamcrest.Matchers.containsString("already credited")));
+
+        verify(accountService, never()).creditBalance(any(), any());
+    }
+
+    @Test
+    @WithMockUser(roles = "CUSTOMER")
+    void creditBalance_returns403ForNonServiceRoleEvenWithReferenceId() throws Exception {
+        mockMvc.perform(put("/api/v1/accounts/123456789012/credit")
+                        .param("amount", "50.00")
+                        .param("referenceId", "refund:txn-1"))
+                .andExpect(status().isForbidden());
+
+        verify(accountService, never()).creditForTransaction(any(), any(), any());
     }
 }

@@ -18,6 +18,11 @@ public interface AccountServiceClient {
     @PutMapping("/api/v1/accounts/{accountNumber}/credit")
     String creditBalance(@PathVariable String accountNumber, @RequestParam BigDecimal amount);
 
+    // Idempotent credit: account-service applies each referenceId at most once, so this is safe to retry.
+    @PutMapping("/api/v1/accounts/{accountNumber}/credit")
+    String creditBalance(@PathVariable("accountNumber") String accountNumber, @RequestParam("amount") BigDecimal amount,
+                         @RequestParam("referenceId") String referenceId);
+
     @GetMapping("/api/v1/accounts/{accountNumber}")
     AccountResponse getAccount(@PathVariable String accountNumber);
 

@@ -6,6 +6,7 @@ import com.banking.accountservice.service.AccountService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -70,10 +71,22 @@ public class AccountController {
     }
 
     // step 4 compensating transaction - service-to-service only
+    // With a referenceId the credit is idempotent: the same reference is applied at most once, so callers can
+    // safely retry (e.g. a Kafka redelivery of a refund or deposit). Without one it behaves as before.
     @PreAuthorize("hasRole('SERVICE')")
     @PutMapping("/{accountNumber}/credit")
-    public ResponseEntity<String> creditBalance(@PathVariable String accountNumber, @RequestParam BigDecimal amount) {
-        accountService.creditBalance(accountNumber, amount);
+    public ResponseEntity<String> creditBalance(@PathVariable String accountNumber, @RequestParam BigDecimal amount,
+                                                @RequestParam(required = false) String referenceId) {
+        if (referenceId == null || referenceId.isBlank()) {
+            accountService.creditBalance(accountNumber, amount);
+            return ResponseEntity.ok("Balance credited Successfully");
+        }
+        try {
+            accountService.creditForTransaction(referenceId, accountNumber, amount);
+        } catch (DataIntegrityViolationException e) {
+            log.info("Credit with reference {} already applied to account {} - skipping duplicate", referenceId, accountNumber);
+            return ResponseEntity.ok("Balance already credited for reference: " + referenceId);
+        }
         return ResponseEntity.ok("Balance credited Successfully");
     }
 }

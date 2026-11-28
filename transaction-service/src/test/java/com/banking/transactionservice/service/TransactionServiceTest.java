@@ -313,7 +313,7 @@ class TransactionServiceTest {
         TransactionResponse response = transactionService.verifyOTP("txn-1", "123456", authenticationAs(OWNER_USER_ID, "ROLE_CUSTOMER"));
 
         assertThat(response.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
-        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"));
+        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
         verify(kafkaTemplate).send(eq("transaction.refunded"), any());
     }
 
@@ -332,7 +332,7 @@ class TransactionServiceTest {
         verify(redisTemplate).delete("verification:otp:txn-1");
         verify(kafkaTemplate).send(eq("fraud.detected"), eq("111111111111"), any());
         verify(kafkaTemplate).send(eq("transaction.refunded"), any());
-        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"));
+        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
     }
 
     @Test
@@ -364,7 +364,7 @@ class TransactionServiceTest {
 
         transactionService.processDeposit("pay-1", "111111111111", OWNER_USER_ID, new BigDecimal("75.00"), "pi_123");
 
-        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("75.00"));
+        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("75.00"), "payment:pay-1");
         ArgumentCaptor<Transaction> captor = ArgumentCaptor.forClass(Transaction.class);
         verify(transactionRepository).save(captor.capture());
         assertThat(captor.getValue().getStatus()).isEqualTo(TransactionStatus.COMPLETED);
@@ -378,7 +378,7 @@ class TransactionServiceTest {
 
         transactionService.processDeposit("pay-1", "111111111111", OWNER_USER_ID, new BigDecimal("75.00"), "pi_123");
 
-        verify(accountServiceClient, never()).creditBalance(any(), any());
+        verify(accountServiceClient, never()).creditBalance(any(), any(), any());
         verify(transactionRepository, never()).save(any());
     }
 
@@ -418,7 +418,7 @@ class TransactionServiceTest {
         transactionService.processFraudCheckFailure("txn-1", "account service timeout");
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
-        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"));
+        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
         verify(kafkaTemplate).send(eq("transaction.refunded"), any());
     }
 
@@ -429,7 +429,7 @@ class TransactionServiceTest {
 
         transactionService.processFraudCheckFailure("txn-1", "reason");
 
-        verify(accountServiceClient, never()).creditBalance(any(), any());
+        verify(accountServiceClient, never()).creditBalance(any(), any(), any());
     }
 
     // --- handleOtpExpired ---

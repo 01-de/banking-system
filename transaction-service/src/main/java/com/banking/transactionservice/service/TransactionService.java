@@ -152,7 +152,8 @@ public class TransactionService {
             return;
         }
 
-        accountServiceClient.creditBalance(accountNumber, amount);
+        // Idempotent: if the save below fails and Kafka redelivers, the account is not credited a second time
+        accountServiceClient.creditBalance(accountNumber, amount, idempotencyKey);
 
         Transaction transaction = new Transaction();
         transaction.setUserId(userId);
@@ -239,7 +240,8 @@ public class TransactionService {
     private void compensateTransaction(Transaction transaction, String reason) {
         log.warn("SAGA COMPENSATION refunding: {} amount: {}", transaction.getSenderAccountNumber(), transaction.getAmount());
         // Credit money back to sender synchronously
-        accountServiceClient.creditBalance(transaction.getSenderAccountNumber(), transaction.getAmount());
+        // Idempotent per transaction: a retry after a later failure must not refund twice
+        accountServiceClient.creditBalance(transaction.getSenderAccountNumber(), transaction.getAmount(), "refund:" + transaction.getId());
         transaction.setStatus(TransactionStatus.FLAGGED);
         transaction.setDescription(reason + " - SAGA COMPENSATION executed, amount refunded at " + LocalDateTime.now());
         transactionRepository.save(transaction);
