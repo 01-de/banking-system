@@ -5,13 +5,16 @@ import com.banking.accountservice.dto.CreateAccountRequest;
 import com.banking.accountservice.entity.Account;
 import com.banking.accountservice.entity.AccountStatus;
 import com.banking.accountservice.entity.AccountType;
+import com.banking.accountservice.entity.CreditedTransaction;
 import com.banking.accountservice.repository.AccountRepository;
+import com.banking.accountservice.repository.CreditedTransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.security.SecureRandom;
@@ -23,6 +26,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class AccountService {
     private final AccountRepository accountRepository;
+    private final CreditedTransactionRepository creditedTransactionRepository;
     private static final SecureRandom secureRandom = new SecureRandom();
 
     public AccountResponse createAccount(CreateAccountRequest request, String userId) {
@@ -78,18 +82,20 @@ public class AccountService {
     }
 
     // Block account called by Fraud detection via Kafka
+    @Transactional
     public void blockAccount(String accountNumber) {
         log.info("Blocking account for:{}", accountNumber);
-        Account account = accountRepository.findByAccountNumber(accountNumber).orElseThrow(() -> new RuntimeException("Account not found for accountNumber: " + accountNumber));
+        Account account = lockAccount(accountNumber);
         account.setStatus(AccountStatus.BLOCKED);
         accountRepository.save(account);
         log.info("Blocked account for:{}", accountNumber);
     }
 
     // Unblock account
+    @Transactional
     public void unblockAccount(String accountNumber) {
         log.info("Unblocking account for:{}", accountNumber);
-        Account account = accountRepository.findByAccountNumber(accountNumber).orElseThrow(() -> new RuntimeException("Account not found for accountNumber: " + accountNumber));
+        Account account = lockAccount(accountNumber);
         if (account.getStatus() != AccountStatus.BLOCKED) {
             throw new RuntimeException("Account is not blocked for accountNumber: " + accountNumber);
         }
@@ -99,9 +105,11 @@ public class AccountService {
     }
 
     // Deduct balance called by Transaction Service
+    @Transactional
     public void deductBalance(String accountNumber, BigDecimal amount) {
         log.info("Deducting balance from account:{}", accountNumber);
-        Account account = accountRepository.findByAccountNumber(accountNumber).orElseThrow(() -> new RuntimeException("Account not found for accountNumber: " + accountNumber));
+        requirePositive(amount);
+        Account account = lockAccount(accountNumber);
         if (account.getStatus() != AccountStatus.ACTIVE) {
             throw new RuntimeException("Account is not active for accountNumber: " + accountNumber);
         }
@@ -114,12 +122,34 @@ public class AccountService {
     }
 
     // Credit balance called by Transaction Service
+    @Transactional
     public void creditBalance(String accountNumber, BigDecimal amount) {
         log.info("Crediting balance from account:{}", accountNumber);
-        Account account = accountRepository.findByAccountNumber(accountNumber).orElseThrow(() -> new RuntimeException("Account not found for accountNumber: " + accountNumber));
+        requirePositive(amount);
+        Account account = lockAccount(accountNumber);
         account.setBalance(account.getBalance().add(amount));
         accountRepository.save(account);
         log.info("Credit balance credited from account:{}", accountNumber);
+    }
+
+    // Credit the receiver of a completed transfer exactly once. The dedup marker and the credit commit
+    // or roll back together: if the credit fails, the marker is rolled back so a redelivery can retry it.
+    // A duplicate delivery surfaces as DataIntegrityViolationException (primary key on transactionId).
+    @Transactional
+    public void creditForTransaction(String transactionId, String accountNumber, BigDecimal amount) {
+        creditedTransactionRepository.saveAndFlush(new CreditedTransaction(transactionId, null));
+        creditBalance(accountNumber, amount);
+    }
+
+    private Account lockAccount(String accountNumber) {
+        return accountRepository.findByAccountNumberForUpdate(accountNumber)
+                .orElseThrow(() -> new RuntimeException("Account not found for accountNumber: " + accountNumber));
+    }
+
+    private void requirePositive(BigDecimal amount) {
+        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
     }
 
     private AccountResponse mapToResponse(Account savedAccount) {

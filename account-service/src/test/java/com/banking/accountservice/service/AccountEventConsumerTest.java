@@ -1,7 +1,5 @@
 package com.banking.accountservice.service;
 
-import com.banking.accountservice.entity.CreditedTransaction;
-import com.banking.accountservice.repository.CreditedTransactionRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -12,6 +10,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import java.math.BigDecimal;
 import java.util.Map;
 
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -23,48 +23,50 @@ class AccountEventConsumerTest {
     @Mock
     private AccountService accountService;
 
-    @Mock
-    private CreditedTransactionRepository creditedTransactionRepository;
-
     @InjectMocks
     private AccountEventConsumer consumer;
 
-    @Test
-    void consumeTransactionCompleted_creditsReceiverAccount() {
-        Map<String, Object> payload = Map.of(
+    private static Map<String, Object> completedPayload() {
+        return Map.of(
                 "transactionId", "txn-1",
                 "receiverAccountNumber", "222222222222",
                 "amount", "50.00"
         );
-
-        consumer.consumeTransactionCompleted(payload);
-
-        verify(creditedTransactionRepository).saveAndFlush(any(CreditedTransaction.class));
-        verify(accountService).creditBalance("222222222222", new BigDecimal("50.00"));
     }
 
     @Test
-    void consumeTransactionCompleted_skipsCreditOnDuplicateDelivery() {
-        Map<String, Object> payload = Map.of(
-                "transactionId", "txn-1",
-                "receiverAccountNumber", "222222222222",
-                "amount", "50.00"
-        );
+    void consumeTransactionCompleted_creditsReceiverOnceViaTransactionalMethod() {
+        consumer.consumeTransactionCompleted(completedPayload());
+
+        verify(accountService).creditForTransaction("txn-1", "222222222222", new BigDecimal("50.00"));
+    }
+
+    @Test
+    void consumeTransactionCompleted_skipsQuietlyOnDuplicateDelivery() {
         doThrow(new DataIntegrityViolationException("duplicate key"))
-                .when(creditedTransactionRepository).saveAndFlush(any(CreditedTransaction.class));
+                .when(accountService).creditForTransaction("txn-1", "222222222222", new BigDecimal("50.00"));
 
-        consumer.consumeTransactionCompleted(payload);
-
-        verify(accountService, never()).creditBalance(any(), any());
+        assertThatCode(() -> consumer.consumeTransactionCompleted(completedPayload())).doesNotThrowAnyException();
     }
 
     @Test
-    void consumeTransactionCompleted_swallowsExceptionOnMalformedPayload() {
+    void consumeTransactionCompleted_propagatesCreditFailureSoKafkaRetriesAndDeadLetters() {
+        doThrow(new RuntimeException("Account not found for accountNumber: 222222222222"))
+                .when(accountService).creditForTransaction("txn-1", "222222222222", new BigDecimal("50.00"));
+
+        assertThatThrownBy(() -> consumer.consumeTransactionCompleted(completedPayload()))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Account not found");
+    }
+
+    @Test
+    void consumeTransactionCompleted_rejectsMalformedPayloadAsNonRetryable() {
         Map<String, Object> malformedPayload = Map.of("transactionId", "txn-1");
 
-        consumer.consumeTransactionCompleted(malformedPayload);
+        assertThatThrownBy(() -> consumer.consumeTransactionCompleted(malformedPayload))
+                .isInstanceOf(IllegalArgumentException.class);
 
-        verify(accountService, never()).creditBalance(any(), any());
+        verify(accountService, never()).creditForTransaction(any(), any(), any());
     }
 
     @Test

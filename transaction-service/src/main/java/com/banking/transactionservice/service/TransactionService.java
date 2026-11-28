@@ -66,6 +66,8 @@ public class TransactionService {
             }
         }
 
+        requireValidReceiver(request.getSenderAccountNumber(), request.getReceiverAccountNumber());
+
         log.info("SAGA START - Transfer: {} -> {} amount: {}", request.getSenderAccountNumber(), request.getReceiverAccountNumber(), request.getAmount());
         accountServiceClient.deductBalance(request.getSenderAccountNumber(), request.getAmount());
         Transaction transaction = new Transaction();
@@ -197,6 +199,18 @@ public class TransactionService {
                 log.warn("Transaction {} already resolved concurrently - skipping expiry compensation", transactionId);
             }
         });
+    }
+
+    // The receiver is only credited later, asynchronously, by account-service consuming transaction.completed.
+    // Validate it up front so money is never deducted for a transfer that can't be delivered.
+    private void requireValidReceiver(String senderAccountNumber, String receiverAccountNumber) {
+        if (senderAccountNumber.equals(receiverAccountNumber)) {
+            throw new IllegalArgumentException("Sender and receiver accounts must be different");
+        }
+        // account-service errors (e.g. unknown account) propagate as FeignException before any deduction
+        if (accountServiceClient.getAccount(receiverAccountNumber) == null) {
+            throw new IllegalArgumentException("Receiver account not found: " + receiverAccountNumber);
+        }
     }
 
     private void requireSenderAccountOwner(String senderAccountNumber, String userId) {
