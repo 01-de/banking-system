@@ -1,6 +1,7 @@
 package com.banking.transactionservice.service;
 
 import com.banking.transactionservice.client.AccountServiceClient;
+import com.banking.transactionservice.dto.AccountResponse;
 import com.banking.transactionservice.dto.TransactionResponse;
 import com.banking.transactionservice.dto.TransferRequest;
 import com.banking.transactionservice.entity.Transaction;
@@ -50,9 +51,16 @@ public class TransactionService {
     private static final String TRANSACTION_FRAUD_DETECTED_TOPIC = "fraud.detected";
 
     public TransactionResponse transfer(@RequestBody TransferRequest request, String userId) {
+        // Feign calls to account-service carry a SERVICE token, so account-service cannot tell
+        // which user is behind the deduction - the ownership check must happen here, before any money moves.
+        requireSenderAccountOwner(request.getSenderAccountNumber(), userId);
+
         if (request.getIdempotencyKey() != null) {
             Optional<Transaction> existing = transactionRepository.findByIdempotencyKey(request.getIdempotencyKey());
             if (existing.isPresent()) {
+                if (!userId.equals(existing.get().getUserId())) {
+                    throw new AccessDeniedException("Idempotency key belongs to another user's transaction");
+                }
                 log.info("Idempotency key {} already used for transaction: {} - returning existing", request.getIdempotencyKey(), existing.get().getId());
                 return mapToResponse(existing.get());
             }
@@ -189,6 +197,14 @@ public class TransactionService {
                 log.warn("Transaction {} already resolved concurrently - skipping expiry compensation", transactionId);
             }
         });
+    }
+
+    private void requireSenderAccountOwner(String senderAccountNumber, String userId) {
+        AccountResponse sender = accountServiceClient.getAccount(senderAccountNumber);
+        if (sender == null || !userId.equals(sender.getUserId())) {
+            log.warn("Transfer rejected - user {} does not own sender account {}", userId, senderAccountNumber);
+            throw new AccessDeniedException("You do not have access to account: " + senderAccountNumber);
+        }
     }
 
     private void requireOwnerOrAdmin(Transaction transaction, Authentication authentication) {
