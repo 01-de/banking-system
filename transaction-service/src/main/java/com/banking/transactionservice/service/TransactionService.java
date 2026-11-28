@@ -252,7 +252,7 @@ public class TransactionService {
         refundEvent.put("senderAccountNumber", transaction.getSenderAccountNumber());
         refundEvent.put("amount", transaction.getAmount());
         refundEvent.put("reason", reason);
-        refundEvent.put("email", accountServiceClient.getAccount(transaction.getSenderAccountNumber()).getEmail());
+        refundEvent.put("email", lookupEmailForNotification(transaction.getSenderAccountNumber()));
         kafkaTemplate.send(TRANSACTION_REFUNDED_TOPIC, refundEvent);
         log.info("SAGA COMPENSATION COMPLETE: {} refunded to {}", transaction.getAmount(), transaction.getSenderAccountNumber());
     }
@@ -264,7 +264,7 @@ public class TransactionService {
         fraudEvent.put("accountNumber", transaction.getSenderAccountNumber());
         fraudEvent.put("amount", transaction.getAmount());
         fraudEvent.put("reason", reason);
-        fraudEvent.put("email", accountServiceClient.getAccount(transaction.getSenderAccountNumber()).getEmail());
+        fraudEvent.put("email", lookupEmailForNotification(transaction.getSenderAccountNumber()));
         kafkaTemplate.send(TRANSACTION_FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent);
         log.warn("fraud.detected published - account: {} will be blocked", transaction.getSenderAccountNumber());
 
@@ -276,17 +276,33 @@ public class TransactionService {
     }
 
     private void completeTransaction(Transaction transaction) {
+        // Resolve emails before changing state. Once COMPLETED is saved, a redelivery skips this transaction, so
+        // anything that can fail must happen first - otherwise transaction.completed is never published and the
+        // receiver is never credited. The lookups are also non-fatal: a missing email only loses the notification.
+        String senderEmail = lookupEmailForNotification(transaction.getSenderAccountNumber());
+        String receiverEmail = lookupEmailForNotification(transaction.getReceiverAccountNumber());
+
         transaction.setStatus(TransactionStatus.COMPLETED);
         transaction.setCompletedAt(LocalDateTime.now());
         transactionRepository.save(transaction);
 
-        String senderEmail = accountServiceClient.getAccount(transaction.getSenderAccountNumber()).getEmail();
-        String receiverEmail = accountServiceClient.getAccount(transaction.getReceiverAccountNumber()).getEmail();
         TransactionCompletedEvent completedEvent = new TransactionCompletedEvent(transaction.getId(), transaction.getSenderAccountNumber(), transaction.getReceiverAccountNumber(), transaction.getAmount(), transaction.getDescription(), senderEmail, receiverEmail);
         kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, completedEvent);
 
         log.info("SAGA COMPLETED transaction: {}", transaction.getId());
 
+    }
+
+    // Email is only needed for notifications; notification-service skips events without one. Never let a failed
+    // lookup block money movement or leave a saga step half-done.
+    private String lookupEmailForNotification(String accountNumber) {
+        try {
+            AccountResponse account = accountServiceClient.getAccount(accountNumber);
+            return account != null ? account.getEmail() : null;
+        } catch (Exception e) {
+            log.warn("Could not look up email for account {} - notification will be skipped: {}", accountNumber, e.getMessage());
+            return null;
+        }
     }
 
     private TransactionResponse mapToResponse(Transaction transaction) {

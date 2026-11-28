@@ -407,6 +407,23 @@ class TransactionServiceTest {
         verify(kafkaTemplate, never()).send(eq("transaction.completed"), any());
     }
 
+    @Test
+    void processCleanResult_stillPublishesCompletedEventWhenEmailLookupFails() {
+        // A failed email lookup must not stop transaction.completed - that event is what credits the receiver
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(accountServiceClient.getAccount(anyString())).thenThrow(new RuntimeException("account-service unavailable"));
+
+        transactionService.processCleanResult("txn-1");
+
+        assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
+        ArgumentCaptor<TransactionCompletedEvent> captor = ArgumentCaptor.forClass(TransactionCompletedEvent.class);
+        verify(kafkaTemplate).send(eq("transaction.completed"), captor.capture());
+        assertThat(captor.getValue().getReceiverAccountNumber()).isEqualTo("222222222222");
+        assertThat(captor.getValue().getSenderEmail()).isNull();
+        assertThat(captor.getValue().getReceiverEmail()).isNull();
+    }
+
     // --- processFraudCheckFailure ---
 
     @Test
@@ -430,6 +447,39 @@ class TransactionServiceTest {
         transactionService.processFraudCheckFailure("txn-1", "reason");
 
         verify(accountServiceClient, never()).creditBalance(any(), any(), any());
+    }
+
+    @Test
+    void processFraudCheckFailure_retryAfterSaveFailureReusesSameRefundReference() {
+        // First attempt: refund applied, then the status save fails. The retry sees PROCESSING again and refunds
+        // again - but with the same reference, so account-service applies it only once.
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(transactionRepository.save(any(Transaction.class)))
+                .thenThrow(new RuntimeException("db connection lost"))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(accountServiceClient.getAccount(anyString())).thenReturn(accountResponse("x", "y", "x@example.com"));
+
+        assertThatThrownBy(() -> transactionService.processFraudCheckFailure("txn-1", "timeout"))
+                .hasMessage("db connection lost");
+        transaction.setStatus(TransactionStatus.PROCESSING); // the failed save never persisted FLAGGED
+        transactionService.processFraudCheckFailure("txn-1", "timeout");
+
+        verify(accountServiceClient, times(2)).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
+        assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
+        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+    }
+
+    @Test
+    void processFraudCheckFailure_stillRefundsAndNotifiesWhenEmailLookupFails() {
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(accountServiceClient.getAccount(anyString())).thenThrow(new RuntimeException("account-service unavailable"));
+
+        transactionService.processFraudCheckFailure("txn-1", "timeout");
+
+        verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
+        assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
+        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
     }
 
     // --- handleOtpExpired ---

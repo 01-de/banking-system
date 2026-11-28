@@ -1,6 +1,7 @@
 package com.banking.transactionservice.service;
 
 import com.banking.transactionservice.client.AccountServiceClient;
+import com.banking.transactionservice.dto.AccountResponse;
 import com.banking.transactionservice.entity.Transaction;
 import com.banking.transactionservice.entity.TransactionStatus;
 import com.banking.transactionservice.repository.TransactionRepository;
@@ -43,29 +44,41 @@ public class TransactionEventConsumer {
 
             Transaction transaction = transactionRepository.findById(transactionId).orElseThrow(() -> new IllegalArgumentException("Transaction not found"));
 
-            if (transaction.getStatus() != TransactionStatus.PROCESSING) {
-                log.warn("Transaction status not PROCESSING - transaction: {} reason: {} ", transactionId, reason);
+            if (transaction.getStatus() == TransactionStatus.PROCESSING) {
+                //Claim the transition first so a concurrent redelivery loses the optimistic-lock race
+                //before it can overwrite the OTP or re-publish the notification
+                transaction.setStatus(TransactionStatus.PENDING_VERIFICATION);
+                try {
+                    transactionRepository.save(transaction);
+                } catch (ObjectOptimisticLockingFailureException e) {
+                    log.warn("Transaction {} already being verified by a concurrent delivery - skipping", transactionId);
+                    return;
+                }
+            } else if (transaction.getStatus() == TransactionStatus.PENDING_VERIFICATION) {
+                // A previous attempt claimed the transaction but failed before the OTP was stored or sent.
+                // Resume it, otherwise the transfer stays PENDING_VERIFICATION forever with the money deducted.
+                log.info("Transaction {} already PENDING_VERIFICATION - resuming OTP delivery", transactionId);
+            } else {
+                log.warn("Transaction {} is {} - verification no longer applicable, skipping", transactionId, transaction.getStatus());
                 return;
             }
 
-            //Claim the transition first so a concurrent redelivery loses the optimistic-lock race
-            //before it can overwrite the OTP or re-publish the notification
-            transaction.setStatus(TransactionStatus.PENDING_VERIFICATION);
-            try {
-                transactionRepository.save(transaction);
-            } catch (ObjectOptimisticLockingFailureException e) {
-                log.warn("Transaction {} already being verified by a concurrent delivery - skipping", transactionId);
-                return;
-            }
-
-            String otp = String.format("%06d", (int) (Math.random() * 900000) + 100000);
-            log.info("Generated OTP for transaction: {} - OTP: {}", transactionId, otp);
-
-            //Store OTP in redis which will be expired in 5 minutes
+            //Store OTP in redis which will be expired in 5 minutes. setIfAbsent keeps an OTP from an earlier
+            //attempt, so a redelivery re-sends the same code instead of invalidating one the user may already have.
             String otpKey = "verification:otp:" + transactionId;
-            redisTemplate.opsForValue().set(otpKey, otp, OTP_EXPIRY_MINUTES, TimeUnit.MINUTES);
+            String candidateOtp = String.format("%06d", (int) (Math.random() * 900000) + 100000);
+            Boolean stored = redisTemplate.opsForValue().setIfAbsent(otpKey, candidateOtp, OTP_EXPIRY_MINUTES, TimeUnit.MINUTES);
+            String otp = Boolean.TRUE.equals(stored) ? candidateOtp : redisTemplate.opsForValue().get(otpKey);
+            if (otp == null) {
+                throw new IllegalStateException("OTP for transaction " + transactionId + " could not be stored or read back");
+            }
+            log.info("OTP {} for transaction: {} expires in {} min", Boolean.TRUE.equals(stored) ? "generated" : "reused", transactionId, OTP_EXPIRY_MINUTES);
 
-            log.info("OTP generated for transaction: {} expires in {} min",  transactionId, OTP_EXPIRY_MINUTES);
+            // The OTP email is required - without it the user cannot verify - so a failed lookup must fail the attempt
+            AccountResponse senderAccount = accountServiceClient.getAccount(accountNumber);
+            if (senderAccount == null || senderAccount.getEmail() == null) {
+                throw new IllegalStateException("No email on file for account " + accountNumber + " - cannot deliver OTP");
+            }
 
             Map<String, Object> otpEvent = new HashMap<>();
             otpEvent.put("transactionId", transactionId);
@@ -73,7 +86,7 @@ public class TransactionEventConsumer {
             otpEvent.put("reason", reason);
             otpEvent.put("otp", otp);
             otpEvent.put("amount", payload.get("amount"));
-            otpEvent.put("email", accountServiceClient.getAccount(accountNumber).getEmail());
+            otpEvent.put("email", senderAccount.getEmail());
             kafkaTemplate.send(TRANSACTION_OTP_TOPIC, transactionId, otpEvent);
 
 

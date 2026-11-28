@@ -67,6 +67,7 @@ class TransactionEventConsumerTest {
         when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
         when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(true);
         AccountResponse account = new AccountResponse();
         account.setEmail("john@example.com");
         when(accountServiceClient.getAccount("111111111111")).thenReturn(account);
@@ -79,7 +80,7 @@ class TransactionEventConsumerTest {
         ));
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.PENDING_VERIFICATION);
-        verify(valueOperations).set(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES));
+        verify(valueOperations).setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES));
 
         ArgumentCaptor<Map<String, Object>> eventCaptor = ArgumentCaptor.forClass(Map.class);
         verify(kafkaTemplate).send(eq("transaction.otp.generated"), eq("txn-1"), eventCaptor.capture());
@@ -94,6 +95,71 @@ class TransactionEventConsumerTest {
         consumer.consumeVerificationRequired(Map.of("transactionId", "txn-1", "senderAccountNumber", "111111111111", "reason", "velocity"));
 
         verify(transactionRepository, never()).save(any());
+        verify(kafkaTemplate, never()).send(anyString(), any(), any());
+    }
+
+    private static Map<String, Object> verificationPayload() {
+        return Map.of("transactionId", "txn-1", "senderAccountNumber", "111111111111", "reason", "velocity", "amount", "50.00");
+    }
+
+    private void stubSenderEmail() {
+        AccountResponse account = new AccountResponse();
+        account.setEmail("john@example.com");
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(account);
+    }
+
+    @Test
+    void consumeVerificationRequired_resumesWhenPendingVerificationButNoOtpStored() {
+        // A previous attempt claimed PENDING_VERIFICATION, then failed before storing the OTP
+        transaction.setStatus(TransactionStatus.PENDING_VERIFICATION);
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubSenderEmail();
+
+        consumer.consumeVerificationRequired(verificationPayload());
+
+        verify(transactionRepository, never()).save(any());
+        verify(kafkaTemplate).send(eq("transaction.otp.generated"), eq("txn-1"), any());
+    }
+
+    @Test
+    void consumeVerificationRequired_redeliveryResendsExistingOtpInsteadOfReplacingIt() {
+        transaction.setStatus(TransactionStatus.PENDING_VERIFICATION);
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(false);
+        when(valueOperations.get("verification:otp:txn-1")).thenReturn("654321");
+        stubSenderEmail();
+
+        consumer.consumeVerificationRequired(verificationPayload());
+
+        ArgumentCaptor<Map<String, Object>> eventCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(kafkaTemplate).send(eq("transaction.otp.generated"), eq("txn-1"), eventCaptor.capture());
+        assertThat(eventCaptor.getValue()).containsEntry("otp", "654321");
+    }
+
+    @Test
+    void consumeVerificationRequired_skipsWhenAlreadyResolved() {
+        transaction.setStatus(TransactionStatus.FLAGGED);
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+
+        consumer.consumeVerificationRequired(verificationPayload());
+
+        verify(redisTemplate, never()).opsForValue();
+        verify(kafkaTemplate, never()).send(anyString(), any(), any());
+    }
+
+    @Test
+    void consumeVerificationRequired_doesNotPublishWhenSenderEmailLookupFails() {
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        when(accountServiceClient.getAccount("111111111111")).thenThrow(new RuntimeException("account-service unavailable"));
+
+        consumer.consumeVerificationRequired(verificationPayload());
+
         verify(kafkaTemplate, never()).send(anyString(), any(), any());
     }
 
