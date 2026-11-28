@@ -42,16 +42,15 @@ public class AccountEventConsumer {
     }
 
     // Consume fraud.detected event from kafka
-    // Blocks the flagged account
+    // Blocks the flagged account. Not swallowed: if blocking fails the account would stay usable, so the
+    // error handler retries and then dead-letters it. Blocking an already-blocked account is harmless.
     @KafkaListener(topics = "fraud.detected")
     public void consumeFraudDetected(@Payload Map<String, Object> payload) {
-        try  {
-            String accountNumber = (String) payload.get("accountNumber");
-            log.info("Fraud detected from account: {}", accountNumber);
-            accountService.blockAccount(accountNumber);
-
-        } catch (Exception e) {
-            log.error("Error while handling fraud detected: {}", e.getMessage());
+        Object accountNumber = payload.get("accountNumber");
+        if (accountNumber == null) {
+            throw new IllegalArgumentException("Malformed fraud.detected payload: " + payload);
         }
+        log.info("Fraud detected from account: {}", accountNumber);
+        accountService.blockAccount(accountNumber.toString());
     }
 }

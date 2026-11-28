@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -151,23 +152,27 @@ class TransactionEventConsumerTest {
     }
 
     @Test
-    void consumeVerificationRequired_doesNotPublishWhenSenderEmailLookupFails() {
+    void consumeVerificationRequired_propagatesSenderEmailLookupFailureForRetry() {
+        // The status is already PENDING_VERIFICATION and the OTP stored, so the retry resumes and re-sends it
         when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
         when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(true);
         when(accountServiceClient.getAccount("111111111111")).thenThrow(new RuntimeException("account-service unavailable"));
 
-        consumer.consumeVerificationRequired(verificationPayload());
+        assertThatThrownBy(() -> consumer.consumeVerificationRequired(verificationPayload()))
+                .hasMessage("account-service unavailable");
 
         verify(kafkaTemplate, never()).send(anyString(), any(), any());
     }
 
     @Test
-    void consumeVerificationRequired_swallowsExceptionWhenTransactionMissing() {
+    void consumeVerificationRequired_rejectsUnknownTransactionAsNonRetryable() {
         when(transactionRepository.findById("missing")).thenReturn(Optional.empty());
 
-        consumer.consumeVerificationRequired(Map.of("transactionId", "missing", "senderAccountNumber", "111111111111", "reason", "velocity"));
+        assertThatThrownBy(() -> consumer.consumeVerificationRequired(
+                Map.of("transactionId", "missing", "senderAccountNumber", "111111111111", "reason", "velocity")))
+                .isInstanceOf(IllegalArgumentException.class);
 
         verify(kafkaTemplate, never()).send(anyString(), any(), any());
     }
@@ -197,5 +202,24 @@ class TransactionEventConsumerTest {
         ));
 
         verify(transactionService).processDeposit(eq("pay-1"), eq("111111111111"), eq("user-1"), eq(new java.math.BigDecimal("50.00")), eq("pi_123"));
+    }
+
+    @Test
+    void consumePaymentCompleted_rejectsPayloadMissingAmountAsNonRetryable() {
+        assertThatThrownBy(() -> consumer.consumePaymentCompleted(Map.of(
+                "paymentId", "pay-1", "userId", "user-1", "accountNumber", "111111111111")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("amount");
+
+        verify(transactionService, never()).processDeposit(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void consumeFraudCheckFailed_propagatesCompensationFailureForRetry() {
+        org.mockito.Mockito.doThrow(new RuntimeException("account-service unavailable"))
+                .when(transactionService).processFraudCheckFailure("txn-1", "suspicious");
+
+        assertThatThrownBy(() -> consumer.consumeFraudCheckFailed(Map.of("transactionId", "txn-1", "reason", "suspicious")))
+                .hasMessage("account-service unavailable");
     }
 }

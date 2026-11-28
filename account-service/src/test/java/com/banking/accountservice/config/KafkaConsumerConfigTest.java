@@ -10,6 +10,7 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.kafka.autoconfigure.KafkaAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.KafkaOperations;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.listener.MessageListenerContainer;
@@ -40,7 +41,9 @@ class KafkaConsumerConfigTest {
             ConcurrentKafkaListenerContainerFactory<?, ?> factory =
                     context.getBean("kafkaListenerContainerFactory", ConcurrentKafkaListenerContainerFactory.class);
             assertThat(ReflectionTestUtils.getField(factory, "commonErrorHandler")).isSameAs(handler);
-            assertThat(context.getBean(NewTopic.class).name()).isEqualTo("transaction.completed.DLT");
+            assertThat(ReflectionTestUtils.<java.util.Collection<NewTopic>>invokeMethod(
+                    context.getBean(KafkaAdmin.NewTopics.class), "getNewTopics").stream().map(NewTopic::name))
+                    .containsExactlyInAnyOrder("transaction.completed.DLT", "fraud.detected.DLT");
         });
     }
 

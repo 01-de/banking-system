@@ -79,12 +79,19 @@ class AccountEventConsumerTest {
     }
 
     @Test
-    void consumeFraudDetected_swallowsExceptionWhenBlockingFails() {
+    void consumeFraudDetected_propagatesBlockingFailureSoKafkaRetriesAndDeadLetters() {
         Map<String, Object> payload = Map.of("accountNumber", "222222222222");
         doThrow(new RuntimeException("account not found")).when(accountService).blockAccount("222222222222");
 
-        consumer.consumeFraudDetected(payload);
+        assertThatThrownBy(() -> consumer.consumeFraudDetected(payload))
+                .hasMessage("account not found");
+    }
 
-        verify(accountService).blockAccount("222222222222");
+    @Test
+    void consumeFraudDetected_rejectsMalformedPayloadAsNonRetryable() {
+        assertThatThrownBy(() -> consumer.consumeFraudDetected(Map.of("reason", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        verify(accountService, never()).blockAccount(any());
     }
 }
