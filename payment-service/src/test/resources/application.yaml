@@ -1,0 +1,72 @@
+spring:
+  application:
+    name: payment-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/bank_payment_db}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:admin}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL_ENABLED:false}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      security.protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      sasl.mechanism: ${KAFKA_SASL_MECHANISM:PLAIN}
+      sasl.jaas.config: org.apache.kafka.common.security.scram.ScramLoginModule required username="${KAFKA_USERNAME:}" password="${KAFKA_PASSWORD:}";
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      retries: 3
+      properties:
+        enable.idempotence: true
+
+stripe:
+  secret-key: sk_test_dummy
+  webhook-secret: whsec_dummy
+
+jwt:
+  public-key: |
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnHSGHqsvbuHFj94CX8zf
+    W7Qq9TGyZIJc8Ua5BdV8hI/NAqtz7qgXZxRKqzPwqL7XosdKFBdwzZJsFLY1X6nG
+    uu5XlXb6tmv2OcUsMc+3y3udpjK8mLI4UI6UKINPO5T3/bBV+ozFhO+nNSNv0zVh
+    0gSKfecEXUkiZhS12FuGv5ogGfKqiL3nqwJ88jMzQq0z1uMdGeVQwxMol286ieUx
+    A4oLHwQ67Am2X7kk8ThApNHmpZtaNwBbkiJzPzToOWMrfGPNkZnIm6BdFFl9Vp38
+    3pZvAeT5SdadLz5dLZF+ncCVMy9C6NDpooPlR25VYZk4eZSC3XxNUkwcNGL8Hh6m
+    vwIDAQAB
+    -----END PUBLIC KEY-----
+
+account:
+  service:
+    url: http://localhost:8081
+
+auth:
+  service:
+    url: http://localhost:8086
+
+internal:
+  service-id: payment-service
+  service-secret: test-service-secret
+
+server:
+  port: 8083
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info
