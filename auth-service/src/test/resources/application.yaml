@@ -1,0 +1,84 @@
+spring:
+  application:
+    name: auth-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/bank_auth_db}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:admin}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL_ENABLED:false}
+
+server:
+  port: 8086
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+jwt:
+  private-key: |
+    -----BEGIN PRIVATE KEY-----
+    MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDT/B0ZlqWhhp8v
+    HdLeHGQ+68/puOXn6FUDlNaGBmoGAaFX4nNfXgKZpGDNFqttmDj1tSJv0DEA8rSP
+    IcVk8O+3jxaJrpfOGKqdUwId5yJmgeoDv/I/XL5vgJ76V4yBCkRa+LBuQWh9Xmqv
+    r9z5wV6Zwmjve0253MThj3ijmPcIG6QFXdxnAyz06BYcBCJ5YizyUA2X2N9pNDTZ
+    QalgrW9ks1MzfMJoHMoaqhjTqDI/9J/rZm0DS1pI9ujKnHUXJN/EunHIVxIcwGiP
+    7PobLUbOhc+nQc/bITmcM/DNJJBCyPnptrOBI9K7QIW0g5rXKCtQKL5EMoY5FZws
+    cKcGoKnBAgMBAAECggEADVpo+drpuYxJnDXwecHHlcgUa3hUcSCLNGPMhJpEVPcG
+    0wqmclgxaTy3xUt7hnaLhfzAO9NdNt5S/d4meUaNDx7CEG+xS8/1dV4MeNY9rj/a
+    Phy59YBR1aPAP+xCY0GCj0lxkaxomNcY+NKm5Iun+h8LLaSyf3X25+957bI9w2Ke
+    /WbYKY3R6WTf0CNWtDpBlWPo/OhrM9LdSUpveojlFVp+eBpraOh1eLisfOhVfke/
+    Dp+vpfwS5xArivJdGQFpJ20HcsBHir9OY2a3ZLYZ8ZH14mAeWtdKXgM3Gp3TAqgo
+    G44HcA2wa6U8h1B7CPlYI/VGZyAKJN48yrWaUv/T8QKBgQDvAC+EjB8bSXxF7jQd
+    xsgK8EqMxEgFW162Jy2B0TUkdCKtC6qUQuasD4J8NkkTGRQpHkS0zqZ3Ak85VVB1
+    9aOGRLXjvCcIA4MkEkxJOYBHASS/dfpwM8PFidQKsFxAbRUWcISdJgrmGXhqaf0f
+    xWwBTj7Ei6/XcWcAsAqwqOhmCQKBgQDjEAMp3TepuYLWdPYuTa4wmkK/VH55VOkp
+    S7rnJcdZstfRitBteFSuXV+QfIQyAwjf80T007ixKXlXLV55LZjXmHhWr0uhyw1L
+    BSXbwGwcHZD4W/FVZLGDTtDAxrro0aVkddKyvo5sN0RKMyltCrw0GL1R9EMqf8lq
+    4zRtq5zT+QKBgG3s+O4PALOtPfJwGBpl9lZJpRBPqwyDtPE03dJqpfWpUNWkmwVs
+    K+qRi6OT2FJnY4Vx/YnnzlrIfiXRnptSqq6z5bDkNlOSQfwSSnIXd2+xD/Tbz59R
+    v8aYmSV9bkDXqy5R/DzHZZXluyO+sgSt6fpDwczmrq754rVHQvN0DMf5AoGBAKou
+    9jAKfg3X3Rif0WQjFMuY0y5URfbqjVdGS2+0ARZZ1ShYwp9J8S4/DcFdkjdpzt0L
+    mENn7KXcT/XnK0fnxQbSYF+YQzeg2PXBhf6O2ni4ME/1mYxHTET+bbgPO0gE2dHR
+    /Xm7GURCqAx1DDeONEFXyY4DZdQUswJKCKGqXoEBAoGAC3ugWShLohpUtMKOHLXw
+    YAtPrZaJveUiwmU6iD84KF6zDkt/t9VSDaZpoKufsiKQ4ftPGg0KRtk3m7zVhiBz
+    GFCJGez47r25NooJnzsmOX7999K3QOZev9kDTSBrsldLBIBQWj2nYt9WLq48YxlG
+    5IeoJfjghA2xhwaCWRuX3rA=
+    -----END PRIVATE KEY-----
+  public-key: |
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0/wdGZaloYafLx3S3hxk
+    PuvP6bjl5+hVA5TWhgZqBgGhV+JzX14CmaRgzRarbZg49bUib9AxAPK0jyHFZPDv
+    t48Wia6XzhiqnVMCHeciZoHqA7/yP1y+b4Ce+leMgQpEWviwbkFofV5qr6/c+cFe
+    mcJo73tNudzE4Y94o5j3CBukBV3cZwMs9OgWHAQieWIs8lANl9jfaTQ02UGpYK1v
+    ZLNTM3zCaBzKGqoY06gyP/Sf62ZtA0taSPboypx1FyTfxLpxyFcSHMBoj+z6Gy1G
+    zoXPp0HP2yE5nDPwzSSQQsj56bazgSPSu0CFtIOa1ygrUCi+RDKGORWcLHCnBqCp
+    wQIDAQAB
+    -----END PUBLIC KEY-----
+  access-token-ttl-minutes: 15
+  refresh-token-ttl-days: 7
+  service-token-ttl-minutes: 2
+
+internal:
+  service-credentials:
+    transaction-service:
+      secret: test-transaction-service-secret
+    fraud-detection-service:
+      secret: test-fraud-detection-service-secret
+    payment-service:
+      secret: test-payment-service-secret
