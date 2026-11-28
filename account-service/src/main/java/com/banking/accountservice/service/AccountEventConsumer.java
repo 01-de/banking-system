@@ -1,7 +1,5 @@
 package com.banking.accountservice.service;
 
-import com.banking.accountservice.entity.CreditedTransaction;
-import com.banking.accountservice.repository.CreditedTransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -18,29 +16,28 @@ import java.util.Map;
 public class AccountEventConsumer {
 
     private final AccountService accountService;
-    private final CreditedTransactionRepository creditedTransactionRepository;
 
     // Consume transaction.completed from kafka
     // No fraud detected and crediting receiver
-
+    //
+    // Failures are deliberately NOT swallowed: the exception reaches KafkaConsumerConfig's error handler,
+    // which retries and then parks the record on transaction.completed.DLT instead of dropping it.
+    // Only a duplicate delivery is handled here - it is expected and harmless.
     @KafkaListener(topics = "transaction.completed")
     public void consumeTransactionCompleted(@Payload Map<String, Object> payload) {
+        String transactionId = (String) payload.get("transactionId");
+        String receiverAccountNumber = (String) payload.get("receiverAccountNumber");
+        Object amountValue = payload.get("amount");
+        if (transactionId == null || receiverAccountNumber == null || amountValue == null) {
+            throw new IllegalArgumentException("Malformed transaction.completed payload: " + payload);
+        }
+        BigDecimal amount = new BigDecimal(amountValue.toString());
+
         try {
-            String transactionId = (String) payload.get("transactionId");
-            String receiverAccountNumber = (String) payload.get("receiverAccountNumber");
-            BigDecimal amount = new BigDecimal(payload.get("amount").toString());
-
-            try {
-                creditedTransactionRepository.saveAndFlush(new CreditedTransaction(transactionId, null));
-            } catch (DataIntegrityViolationException e) {
-                log.info("Transaction {} already credited - skipping duplicate delivery", transactionId);
-                return;
-            }
-
-            log.info("Crediting account: {} amount: {}", receiverAccountNumber, amount);
-            accountService.creditBalance(receiverAccountNumber, amount);
-        } catch (Exception e) {
-            log.error("Error while credit account: {}", e.getMessage());
+            log.info("Crediting account: {} amount: {} for transaction: {}", receiverAccountNumber, amount, transactionId);
+            accountService.creditForTransaction(transactionId, receiverAccountNumber, amount);
+        } catch (DataIntegrityViolationException e) {
+            log.info("Transaction {} already credited - skipping duplicate delivery", transactionId);
         }
     }
 

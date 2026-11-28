@@ -102,6 +102,7 @@ class TransactionServiceTest {
     void transfer_deductsBalanceSavesProcessingTransactionAndPublishesInitiatedEvent() {
         TransferRequest request = new TransferRequest("111111111111", "222222222222", new BigDecimal("50.00"), "Rent", null);
         when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+        when(accountServiceClient.getAccount("222222222222")).thenReturn(accountResponse("222222222222", "user-2", "b@x.com"));
         when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         TransactionResponse response = transactionService.transfer(request, OWNER_USER_ID);
@@ -151,6 +152,47 @@ class TransactionServiceTest {
 
         assertThatThrownBy(() -> transactionService.transfer(request, "other-user"))
                 .isInstanceOf(AccessDeniedException.class);
+
+        verify(accountServiceClient, never()).deductBalance(any(), any());
+        verify(transactionRepository, never()).save(any());
+    }
+
+    @Test
+    void transfer_propagatesErrorAndDoesNotDeductWhenReceiverAccountLookupFails() {
+        TransferRequest request = new TransferRequest("111111111111", "999999999999", new BigDecimal("50.00"), "Rent", null);
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+        when(accountServiceClient.getAccount("999999999999")).thenThrow(new RuntimeException("Account not found"));
+
+        assertThatThrownBy(() -> transactionService.transfer(request, OWNER_USER_ID))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("Account not found");
+
+        verify(accountServiceClient, never()).deductBalance(any(), any());
+        verify(transactionRepository, never()).save(any());
+        verify(kafkaTemplate, never()).send(anyString(), any());
+    }
+
+    @Test
+    void transfer_rejectsWhenReceiverAccountLookupReturnsNothing() {
+        TransferRequest request = new TransferRequest("111111111111", "999999999999", new BigDecimal("50.00"), "Rent", null);
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+        when(accountServiceClient.getAccount("999999999999")).thenReturn(null);
+
+        assertThatThrownBy(() -> transactionService.transfer(request, OWNER_USER_ID))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Receiver account not found");
+
+        verify(accountServiceClient, never()).deductBalance(any(), any());
+    }
+
+    @Test
+    void transfer_rejectsTransferToSameAccount() {
+        TransferRequest request = new TransferRequest("111111111111", "111111111111", new BigDecimal("50.00"), "Rent", null);
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+
+        assertThatThrownBy(() -> transactionService.transfer(request, OWNER_USER_ID))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must be different");
 
         verify(accountServiceClient, never()).deductBalance(any(), any());
         verify(transactionRepository, never()).save(any());

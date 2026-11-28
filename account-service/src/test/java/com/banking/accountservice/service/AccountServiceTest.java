@@ -5,7 +5,9 @@ import com.banking.accountservice.dto.CreateAccountRequest;
 import com.banking.accountservice.entity.Account;
 import com.banking.accountservice.entity.AccountStatus;
 import com.banking.accountservice.entity.AccountType;
+import com.banking.accountservice.entity.CreditedTransaction;
 import com.banking.accountservice.repository.AccountRepository;
+import com.banking.accountservice.repository.CreditedTransactionRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -13,6 +15,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -25,6 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -37,6 +41,9 @@ class AccountServiceTest {
 
     @Mock
     private AccountRepository accountRepository;
+
+    @Mock
+    private CreditedTransactionRepository creditedTransactionRepository;
 
     @InjectMocks
     private AccountService accountService;
@@ -280,5 +287,41 @@ class AccountServiceTest {
 
         assertThat(account.getStatus()).isEqualTo(AccountStatus.ACTIVE);
         verify(accountRepository).save(account);
+    }
+
+    @Test
+    void creditForTransaction_recordsDedupMarkerThenCreditsReceiver() {
+        when(accountRepository.findByAccountNumberForUpdate("123456789012")).thenReturn(Optional.of(account));
+
+        accountService.creditForTransaction("txn-1", "123456789012", new BigDecimal("50.00"));
+
+        ArgumentCaptor<CreditedTransaction> captor = ArgumentCaptor.forClass(CreditedTransaction.class);
+        verify(creditedTransactionRepository).saveAndFlush(captor.capture());
+        assertThat(captor.getValue().getTransactionId()).isEqualTo("txn-1");
+        assertThat(account.getBalance()).isEqualByComparingTo("550.00");
+        verify(accountRepository).save(account);
+    }
+
+    @Test
+    void creditForTransaction_doesNotCreditWhenAlreadyRecorded() {
+        doThrow(new DataIntegrityViolationException("duplicate key"))
+                .when(creditedTransactionRepository).saveAndFlush(any(CreditedTransaction.class));
+
+        assertThatThrownBy(() -> accountService.creditForTransaction("txn-1", "123456789012", new BigDecimal("50.00")))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        verify(accountRepository, never()).findByAccountNumberForUpdate(any());
+        verify(accountRepository, never()).save(any());
+    }
+
+    @Test
+    void creditForTransaction_propagatesWhenReceiverMissingSoMarkerRollsBack() {
+        when(accountRepository.findByAccountNumberForUpdate("unknown")).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> accountService.creditForTransaction("txn-1", "unknown", new BigDecimal("50.00")))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Account not found");
+
+        verify(accountRepository, never()).save(any());
     }
 }

@@ -5,7 +5,9 @@ import com.banking.accountservice.dto.CreateAccountRequest;
 import com.banking.accountservice.entity.Account;
 import com.banking.accountservice.entity.AccountStatus;
 import com.banking.accountservice.entity.AccountType;
+import com.banking.accountservice.entity.CreditedTransaction;
 import com.banking.accountservice.repository.AccountRepository;
+import com.banking.accountservice.repository.CreditedTransactionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.access.AccessDeniedException;
@@ -24,6 +26,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class AccountService {
     private final AccountRepository accountRepository;
+    private final CreditedTransactionRepository creditedTransactionRepository;
     private static final SecureRandom secureRandom = new SecureRandom();
 
     public AccountResponse createAccount(CreateAccountRequest request, String userId) {
@@ -127,6 +130,15 @@ public class AccountService {
         account.setBalance(account.getBalance().add(amount));
         accountRepository.save(account);
         log.info("Credit balance credited from account:{}", accountNumber);
+    }
+
+    // Credit the receiver of a completed transfer exactly once. The dedup marker and the credit commit
+    // or roll back together: if the credit fails, the marker is rolled back so a redelivery can retry it.
+    // A duplicate delivery surfaces as DataIntegrityViolationException (primary key on transactionId).
+    @Transactional
+    public void creditForTransaction(String transactionId, String accountNumber, BigDecimal amount) {
+        creditedTransactionRepository.saveAndFlush(new CreditedTransaction(transactionId, null));
+        creditBalance(accountNumber, amount);
     }
 
     private Account lockAccount(String accountNumber) {
