@@ -58,7 +58,8 @@ public class PaymentService {
 
     public PaymentOrderResponse createPaymentOrder(CreatePaymentRequest request, String userId) throws StripeException {
         log.info("Creating Payment Order for account: {} amount: {}", request.getAccountNumber(), request.getAmount());
-        long convertedAmount = request.getAmount().multiply(java.math.BigDecimal.valueOf(100)).longValue();
+        // Exact: throws instead of silently dropping fractions of a cent (request validation already caps scale at 2)
+        long convertedAmount = request.getAmount().movePointRight(2).longValueExact();
 
         PaymentIntentCreateParams.Builder paramsBuilder = PaymentIntentCreateParams.builder()
                 .setAmount(convertedAmount)

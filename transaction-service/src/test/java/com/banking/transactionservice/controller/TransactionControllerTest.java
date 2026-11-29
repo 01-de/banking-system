@@ -89,6 +89,19 @@ class TransactionControllerTest {
     }
 
     @Test
+    @WithMockUser(roles = "CUSTOMER")
+    void transfer_returns400ForMoreThanTwoDecimalPlaces() throws Exception {
+        TransferRequest request = new TransferRequest("111111111111", "222222222222", new BigDecimal("10.999"), "Rent", null);
+
+        mockMvc.perform(post("/api/v1/transactions/transfer")
+                        .contentType("application/json")
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isBadRequest());
+
+        verify(transactionService, never()).transfer(any(), any());
+    }
+
+    @Test
     @WithMockUser(roles = "ADMIN")
     void transfer_returns403ForNonCustomerRole() throws Exception {
         TransferRequest request = new TransferRequest("111111111111", "222222222222", new BigDecimal("50.00"), "Rent", null);

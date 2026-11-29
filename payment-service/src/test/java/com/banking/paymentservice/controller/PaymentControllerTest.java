@@ -78,6 +78,40 @@ class PaymentControllerTest {
                 .andExpect(jsonPath("$.status").value("CREATED"));
     }
 
+    private org.springframework.test.web.servlet.ResultActions postOrder(String amount) throws Exception {
+        CreatePaymentRequest request = new CreatePaymentRequest();
+        request.setAccountNumber("123456789012");
+        request.setAmount(new BigDecimal(amount));
+        return mockMvc.perform(post("/api/v1/payments/create-order")
+                .contentType("application/json")
+                .content(objectMapper.writeValueAsString(request))
+                .with(csrf()));
+    }
+
+    @Test
+    @WithMockUser(roles = "CUSTOMER")
+    void createPaymentOrder_returns400ForMoreThanTwoDecimalPlaces() throws Exception {
+        postOrder("10.999").andExpect(status().isBadRequest());
+
+        verify(paymentService, never()).createPaymentOrder(any(), any());
+    }
+
+    @Test
+    @WithMockUser(roles = "CUSTOMER")
+    void createPaymentOrder_returns400BelowStripeMinimum() throws Exception {
+        postOrder("0.49").andExpect(status().isBadRequest());
+
+        verify(paymentService, never()).createPaymentOrder(any(), any());
+    }
+
+    @Test
+    @WithMockUser(username = "user-1", roles = "CUSTOMER")
+    void createPaymentOrder_acceptsStripeMinimumAmount() throws Exception {
+        postOrder("0.50").andExpect(status().isCreated());
+
+        verify(paymentService).createPaymentOrder(any(CreatePaymentRequest.class), eq("user-1"));
+    }
+
     @Test
     @WithMockUser(roles = "CUSTOMER")
     void createPaymentOrder_returns400ForInvalidRequest() throws Exception {

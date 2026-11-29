@@ -150,6 +150,17 @@ class PaymentServiceTest {
     }
 
     @Test
+    void createPaymentOrder_refusesToSilentlyDropFractionsOfACent() {
+        CreatePaymentRequest request = new CreatePaymentRequest();
+        request.setAccountNumber("123456789012");
+        request.setAmount(new BigDecimal("10.999")); // bypassing controller validation
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> paymentService.createPaymentOrder(request, OWNER_USER_ID))
+                .isInstanceOf(ArithmeticException.class);
+        verify(paymentRepository, never()).save(any());
+    }
+
+    @Test
     void createPaymentOrder_omitsDescriptionWhenBlank() throws Exception {
         paymentIntentStatic = mockStatic(PaymentIntent.class);
         PaymentIntent stripeIntent = mock(PaymentIntent.class);
