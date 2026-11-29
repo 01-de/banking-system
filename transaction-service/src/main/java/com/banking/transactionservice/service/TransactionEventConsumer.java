@@ -15,6 +15,7 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -34,6 +35,8 @@ public class TransactionEventConsumer {
     private final RedisTemplate<String, String> redisTemplate;
     private final AccountServiceClient accountServiceClient;
     private static final long OTP_EXPIRY_MINUTES = 5;
+    // Math.random() is predictable; an OTP must come from a cryptographically secure generator
+    private static final SecureRandom OTP_RANDOM = new SecureRandom();
     private static final long OTP_SEND_TIMEOUT_SECONDS = 10;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private static final String TRANSACTION_OTP_TOPIC = "transaction.otp.generated";
@@ -73,7 +76,7 @@ public class TransactionEventConsumer {
         //Store OTP in redis which will be expired in 5 minutes. setIfAbsent keeps an OTP from an earlier
         //attempt, so a redelivery re-sends the same code instead of invalidating one the user may already have.
         String otpKey = "verification:otp:" + transactionId;
-        String candidateOtp = String.format("%06d", (int) (Math.random() * 900000) + 100000);
+        String candidateOtp = String.format("%06d", OTP_RANDOM.nextInt(1_000_000));
         Boolean stored = redisTemplate.opsForValue().setIfAbsent(otpKey, candidateOtp, OTP_EXPIRY_MINUTES, TimeUnit.MINUTES);
         String otp = Boolean.TRUE.equals(stored) ? candidateOtp : redisTemplate.opsForValue().get(otpKey);
         if (otp == null) {

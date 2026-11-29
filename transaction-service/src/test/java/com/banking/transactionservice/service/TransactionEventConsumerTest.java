@@ -88,6 +88,7 @@ class TransactionEventConsumerTest {
         ArgumentCaptor<Map<String, Object>> eventCaptor = ArgumentCaptor.forClass(Map.class);
         verify(kafkaTemplate).send(eq("transaction.otp.generated"), eq("txn-1"), eventCaptor.capture());
         assertThat(eventCaptor.getValue()).containsEntry("email", "john@example.com");
+        assertThat((String) eventCaptor.getValue().get("otp")).matches("\\d{6}");
     }
 
     @Test
