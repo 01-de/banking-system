@@ -15,6 +15,7 @@ Kafka (Redpanda), PostgreSQL, and Redis, deployed on Kubernetes.
   - [Request journey](#request-journey-synchronous-path)
   - [Authentication model](#authentication-model)
   - [Saga pattern: choreography, not orchestration](#saga-pattern-choreography-not-orchestration)
+  - [Event delivery and failure handling](#event-delivery-and-failure-handling)
   - [Email notifications](#email-notifications)
   - [CI/CD](#cicd)
 
@@ -235,11 +236,18 @@ transaction-service                fraud-detection-service          notification
         │   processFraudCheckFailure() → compensateTransaction()
 ```
 
-If a redelivered `verification.required` event race arrives twice, the status flip to
-`PENDING_VERIFICATION` is saved with optimistic locking (`@Version` on `Transaction`) — the loser
-gets `ObjectOptimisticLockingFailureException` and is dropped. Similarly, `account-service`
-de-duplicates `transaction.completed` delivery using a `CreditedTransaction` unique-key insert
-before crediting, so a redelivered Kafka message can't double-credit.
+Every step is safe to run twice, because events are delivered at least once (see
+[Event delivery](#event-delivery-and-failure-handling)):
+
+- `account-service` de-duplicates `transaction.completed` with a `CreditedTransaction` marker
+  inserted in the same DB transaction as the credit, so a redelivery can't double-credit and a
+  failed credit can be retried.
+- Refunds credit with `referenceId = "refund:<txId>"` (`PUT /accounts/{n}/credit?referenceId=…`),
+  which `account-service` applies at most once.
+- If `verification.required` arrives twice concurrently, the status flip to `PENDING_VERIFICATION`
+  is saved with optimistic locking (`@Version` on `Transaction`) and the loser is dropped. A
+  redelivery after a partial failure resumes: the OTP is stored with `setIfAbsent`, so the same
+  code is re-sent rather than replaced.
 
 #### Deposit saga (Stripe)
 
@@ -261,7 +269,12 @@ Stripe                     payment-service                 transaction-service  
 ```
 
 `processDeposit` checks for an existing transaction with the same `payment:<paymentId>`
-idempotency key first, so a duplicate Stripe webhook delivery is a no-op.
+idempotency key first, and credits with that key as its `referenceId`, so a duplicate delivery
+never credits twice.
+
+The webhook answers `200` only once the status change and its event are recorded. It answers
+`400` for an invalid signature and `500` for a processing failure, which Stripe retries for up to
+3 days. Both handlers skip a payment already in the target status.
 
 #### Kafka topic map
 
@@ -278,9 +291,40 @@ idempotency key first, so a duplicate Stripe webhook delivery is a no-op.
 | `payment.completed` | payment-service | transaction-service, notification-service |
 | `payment.failed` | payment-service | notification-service |
 
-All Kafka producers use `acks=all`, `enable.idempotence=true`, `retries=3`. All consumers currently
-run at Spring Boot's default concurrency (1 thread per listener, per pod) with plain auto-commit —
-no custom `ConcurrentKafkaListenerContainerFactory`.
+All Kafka producers use `acks=all`, `enable.idempotence=true`, `retries=3`. All consumers run at
+Spring Boot's default concurrency (1 thread per listener, per pod).
+
+### Event delivery and failure handling
+
+**Publishing — transactional outbox.** `transaction-service` and `payment-service` never send a
+state-change event straight to Kafka. They write it to an `outbox_event` table **in the same DB
+transaction** as the state change (`OutboxService.enqueue`, `Propagation.MANDATORY`), so the two
+commit or roll back together. `OutboxPublisher` polls every 500 ms, locks a batch with
+`FOR UPDATE SKIP LOCKED`, sends each record and waits for the broker's ack, then marks it
+published. On a failure it stops the batch, which preserves order, and retries on the next poll.
+Rows still unsent after 10 attempts are logged as warnings. Published rows are deleted after 7
+days.
+
+| Event | How it's published |
+|---|---|
+| `transaction.initiated`, `transaction.completed`, `transaction.refunded`, `fraud.detected` | Outbox (transaction-service) |
+| `payment.completed`, `payment.failed` | Outbox (payment-service) |
+| `transaction.otp.generated` | Direct send, awaited. Kept out of the DB so OTPs are never stored; a failed send throws, and the resumable handler re-sends the same OTP on retry |
+| `verification.required`, `fraud.check.clean`, `fraud.check.failed` | Direct send, awaited (fraud-detection-service has no DB). A failed result falls back to `fraud.check.failed`, which refunds the transfer |
+
+**Consuming — retries and dead-letter topics.** Listeners in `account-service` and
+`transaction-service` don't swallow exceptions. A failing record is retried 3 times, 1 s apart
+(`KafkaConsumerConfig`), then published to `<topic>.DLT`. A malformed payload or an unknown
+transaction (`IllegalArgumentException`) goes straight to the DLT. The DLT topics are created on
+startup: `transaction.completed.DLT`, `fraud.detected.DLT`, `verification.required.DLT`,
+`fraud.check.clean.DLT`, `fraud.check.failed.DLT` and `payment.completed.DLT`. This needs
+topic-create permission on the broker; otherwise create them by hand. Nothing replays DLT records
+automatically. Inspect them with e.g. `rpk topic consume transaction.completed.DLT`.
+
+**Guarantee: at-least-once.** A crash after the broker acks but before the outbox row is marked
+published re-sends the event, and a retried listener may re-run. Every consumer is idempotent
+(see the saga notes above), so duplicates are harmless, except that `notification-service` may
+occasionally send a duplicate email.
 
 ### Email notifications
 
