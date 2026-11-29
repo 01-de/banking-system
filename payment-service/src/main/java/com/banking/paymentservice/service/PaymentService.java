@@ -20,13 +20,12 @@ import lombok.extern.slf4j.Slf4j;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.openfeign.EnableFeignClients;
-import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
-import repository.PaymentRepository;
+import com.banking.paymentservice.repository.PaymentRepository;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -35,7 +34,6 @@ import java.util.Optional;
 @Service
 @Slf4j
 @RequiredArgsConstructor
-@EnableJpaRepositories(basePackages = {"repository", "com.banking.paymentservice.outbox"})
 @EnableFeignClients(basePackages = "com.banking.paymentservice.client")
 public class PaymentService {
     private static final String PAYMENT_COMPLETED_TOPIC = "payment.completed";

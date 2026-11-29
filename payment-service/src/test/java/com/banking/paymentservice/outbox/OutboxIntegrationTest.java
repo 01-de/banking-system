@@ -8,7 +8,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.support.TransactionTemplate;
-import repository.PaymentRepository;
+import com.banking.paymentservice.repository.PaymentRepository;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -19,8 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Runs against the real Postgres database (provided by CI). Also proves OutboxEventRepository is registered:
- * payment-service restricts JPA repository scanning via @EnableJpaRepositories on PaymentService.
+ * Runs against the real Postgres database (provided by CI): the status change and its event commit or roll
+ * back together, and the native SKIP LOCKED query is valid SQL.
  */
 @SpringBootTest(properties = {
         "spring.kafka.admin.auto-create=false", // CI has no Kafka broker

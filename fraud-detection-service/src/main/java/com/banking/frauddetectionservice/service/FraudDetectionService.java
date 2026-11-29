@@ -115,7 +115,7 @@ public class FraudDetectionService {
     }
 
     private boolean isVelocityExceeded(String accountNumber) {
-        String key = "fraud:velocity" + accountNumber;
+        String key = "fraud:velocity:" + accountNumber;
         Long count = redisTemplate.opsForValue().increment(key);
         if (count != null && count == 1) {
             redisTemplate.expire(key, 60, TimeUnit.SECONDS);

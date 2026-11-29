@@ -52,7 +52,7 @@ class PaymentServiceTest {
     private static final String OWNER_USER_ID = "user-1";
 
     @Mock
-    private repository.PaymentRepository paymentRepository;
+    private com.banking.paymentservice.repository.PaymentRepository paymentRepository;
 
     @Mock
     private OutboxService outboxService;
