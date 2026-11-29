@@ -6,6 +6,7 @@ import com.banking.paymentservice.dto.PaymentOrderResponse;
 import com.banking.paymentservice.dto.PaymentStatusResponse;
 import com.banking.paymentservice.entity.Payment;
 import com.banking.paymentservice.entity.PaymentStatus;
+import com.banking.paymentservice.outbox.OutboxService;
 import com.stripe.Stripe;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
@@ -20,27 +21,30 @@ import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 import repository.PaymentRepository;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 @Slf4j
 @RequiredArgsConstructor
-@EnableJpaRepositories(basePackages = "repository")
+@EnableJpaRepositories(basePackages = {"repository", "com.banking.paymentservice.outbox"})
 @EnableFeignClients(basePackages = "com.banking.paymentservice.client")
 public class PaymentService {
     private static final String PAYMENT_COMPLETED_TOPIC = "payment.completed";
     private static final String PAYMENT_FAILED_TOPIC = "payment.failed";
     private static final String CURRENCY = "usd";
     private final PaymentRepository paymentRepository;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    // Status changes and their Kafka events commit together via the outbox; OutboxPublisher relays them
+    private final OutboxService outboxService;
+    private final TransactionTemplate transactionTemplate;
     private final AccountServiceClient accountServiceClient;
     @Value("${stripe.secret-key}")
     private String secretKey;
@@ -111,13 +115,16 @@ public class PaymentService {
         }
     }
 
+    /**
+     * Throws on failure so the controller answers non-2xx and Stripe redelivers (it retries for up to 3 days).
+     * Redelivery is safe: both handlers skip a payment already in the target status.
+     */
     public void handleWebHook(String payload, String signature) {
         Event event;
         try {
             event = Webhook.constructEvent(payload, signature, webhookSecret);
         } catch (SignatureVerificationException e) {
-            log.error("Invalid Stripe webhook signature", e);
-            return;
+            throw new InvalidWebhookSignatureException("Invalid Stripe webhook signature", e);
         }
 
         log.info("Received Webhook Event: {}", event.getType());
@@ -128,65 +135,93 @@ public class PaymentService {
         }
     }
 
-
-    private com.stripe.model.StripeObject deserializePaymentIntent(Event event) throws com.stripe.exception.EventDataObjectDeserializationException {
+    private PaymentIntent deserializePaymentIntent(Event event) {
         com.stripe.model.EventDataObjectDeserializer deserializer = event.getDataObjectDeserializer();
         if (deserializer.getObject().isPresent()) {
-            return deserializer.getObject().get();
+            return (PaymentIntent) deserializer.getObject().get();
         }
-        return deserializer.deserializeUnsafe();
+        try {
+            return (PaymentIntent) deserializer.deserializeUnsafe();
+        } catch (com.stripe.exception.EventDataObjectDeserializationException e) {
+            throw new IllegalStateException("Could not deserialize PaymentIntent from Stripe event " + event.getId(), e);
+        }
+    }
+
+    // A PaymentIntent we never created (e.g. made in the Stripe dashboard) will never match - acknowledge it
+    // instead of failing, or Stripe would keep redelivering it for days.
+    private Optional<Payment> findPayment(PaymentIntent paymentIntent) {
+        Optional<Payment> payment = paymentRepository.findByStripePaymentIntentId(paymentIntent.getId());
+        if (payment.isEmpty()) {
+            log.warn("No payment found for Stripe PaymentIntent {} - ignoring webhook", paymentIntent.getId());
+        }
+        return payment;
     }
 
     private void handlePaymentSuccess(Event event) {
-        try {
-            PaymentIntent paymentIntent = (PaymentIntent) deserializePaymentIntent(event);
-            Payment payment = paymentRepository.findByStripePaymentIntentId(paymentIntent.getId())
-                    .orElseThrow(() -> new RuntimeException("Payment Intent: " + paymentIntent.getId() + " Not Found"));
-            if (payment.getStatus() == PaymentStatus.COMPLETED) {
-                log.info("Payment {} already COMPLETED - ignoring duplicate webhook delivery", payment.getId());
-                return;
-            }
-            payment.setStatus(PaymentStatus.COMPLETED);
-            paymentRepository.save(payment);
-
-            Map<String, Object> eventPayload = new HashMap<>();
-            eventPayload.put("paymentId", payment.getId());
-            eventPayload.put("userId", payment.getUserId());
-            eventPayload.put("accountNumber", payment.getAccountNumber());
-            eventPayload.put("amount", payment.getAmount());
-            eventPayload.put("stripePaymentIntentId", paymentIntent.getId());
-            eventPayload.put("email", accountServiceClient.getAccount(payment.getAccountNumber()).getEmail());
-            kafkaTemplate.send(PAYMENT_COMPLETED_TOPIC, payment.getId(), eventPayload);
-            log.info("Payment Completed: {}", payment.getId());
-
-        } catch (Exception e) {
-            log.error("Error occurred while handling payment success", e);
+        PaymentIntent paymentIntent = deserializePaymentIntent(event);
+        Optional<Payment> found = findPayment(paymentIntent);
+        if (found.isEmpty()) {
+            return;
         }
+        Payment payment = found.get();
+        if (payment.getStatus() == PaymentStatus.COMPLETED) {
+            log.info("Payment {} already COMPLETED - ignoring duplicate webhook delivery", payment.getId());
+            return;
+        }
+
+        Map<String, Object> eventPayload = new HashMap<>();
+        eventPayload.put("paymentId", payment.getId());
+        eventPayload.put("userId", payment.getUserId());
+        eventPayload.put("accountNumber", payment.getAccountNumber());
+        eventPayload.put("amount", payment.getAmount());
+        eventPayload.put("stripePaymentIntentId", paymentIntent.getId());
+        eventPayload.put("email", lookupEmailForNotification(payment.getAccountNumber()));
+
+        // COMPLETED and payment.completed (which credits the account) commit together
+        payment.setStatus(PaymentStatus.COMPLETED);
+        transactionTemplate.executeWithoutResult(status -> {
+            paymentRepository.save(payment);
+            outboxService.enqueue(PAYMENT_COMPLETED_TOPIC, payment.getId(), eventPayload);
+        });
+        log.info("Payment Completed: {}", payment.getId());
     }
 
     private void handlePaymentFailure(Event event) {
-        try {
-            PaymentIntent paymentIntent = (PaymentIntent) deserializePaymentIntent(event);
-            Payment payment = paymentRepository.findByStripePaymentIntentId(paymentIntent.getId())
-                    .orElseThrow(() -> new RuntimeException("Payment Intent: " + paymentIntent.getId() + " Not Found"));
-            if (payment.getStatus() == PaymentStatus.FAILED) {
-                log.info("Payment {} already FAILED - ignoring duplicate webhook delivery", payment.getId());
-                return;
-            }
-            payment.setStatus(PaymentStatus.FAILED);
-            payment.setFailureReason("Payment failed via Stripe");
-            paymentRepository.save(payment);
+        PaymentIntent paymentIntent = deserializePaymentIntent(event);
+        Optional<Payment> found = findPayment(paymentIntent);
+        if (found.isEmpty()) {
+            return;
+        }
+        Payment payment = found.get();
+        if (payment.getStatus() == PaymentStatus.FAILED) {
+            log.info("Payment {} already FAILED - ignoring duplicate webhook delivery", payment.getId());
+            return;
+        }
 
-            Map<String, Object> eventPayload = new HashMap<>();
-            eventPayload.put("paymentId", payment.getId());
-            eventPayload.put("accountNumber", payment.getAccountNumber());
-            eventPayload.put("amount", payment.getAmount());
-            eventPayload.put("reason", "Payment Failed via Stripe");
-            eventPayload.put("email", accountServiceClient.getAccount(payment.getAccountNumber()).getEmail());
-            kafkaTemplate.send(PAYMENT_FAILED_TOPIC, payment.getId(), eventPayload);
-            log.warn("Payment failed: {}", payment.getId());
+        Map<String, Object> eventPayload = new HashMap<>();
+        eventPayload.put("paymentId", payment.getId());
+        eventPayload.put("accountNumber", payment.getAccountNumber());
+        eventPayload.put("amount", payment.getAmount());
+        eventPayload.put("reason", "Payment Failed via Stripe");
+        eventPayload.put("email", lookupEmailForNotification(payment.getAccountNumber()));
+
+        payment.setStatus(PaymentStatus.FAILED);
+        payment.setFailureReason("Payment failed via Stripe");
+        transactionTemplate.executeWithoutResult(status -> {
+            paymentRepository.save(payment);
+            outboxService.enqueue(PAYMENT_FAILED_TOPIC, payment.getId(), eventPayload);
+        });
+        log.warn("Payment failed: {}", payment.getId());
+    }
+
+    // Email is only needed for the notification; notification-service skips events without one
+    private String lookupEmailForNotification(String accountNumber) {
+        try {
+            com.banking.paymentservice.dto.AccountResponse account = accountServiceClient.getAccount(accountNumber);
+            return account != null ? account.getEmail() : null;
         } catch (Exception e) {
-            log.error("Error occurred while handling payment failure", e);
+            log.warn("Could not look up email for account {} - notification will be skipped: {}", accountNumber, e.getMessage());
+            return null;
         }
     }
 }

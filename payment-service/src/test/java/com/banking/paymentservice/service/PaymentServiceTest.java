@@ -7,6 +7,7 @@ import com.banking.paymentservice.dto.PaymentOrderResponse;
 import com.banking.paymentservice.dto.PaymentStatusResponse;
 import com.banking.paymentservice.entity.Payment;
 import com.banking.paymentservice.entity.PaymentStatus;
+import com.banking.paymentservice.outbox.OutboxService;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.model.Event;
 import com.stripe.model.EventDataObjectDeserializer;
@@ -22,7 +23,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
@@ -54,7 +55,10 @@ class PaymentServiceTest {
     private repository.PaymentRepository paymentRepository;
 
     @Mock
-    private KafkaTemplate<String, Object> kafkaTemplate;
+    private OutboxService outboxService;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
 
     @Mock
     private AccountServiceClient accountServiceClient;
@@ -80,6 +84,11 @@ class PaymentServiceTest {
 
     @BeforeEach
     void setUp() {
+        // Run transaction callbacks inline; atomicity is covered by the outbox integration test against Postgres
+        org.mockito.Mockito.lenient().doAnswer(invocation -> {
+            invocation.<java.util.function.Consumer<org.springframework.transaction.TransactionStatus>>getArgument(0).accept(null);
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
         ReflectionTestUtils.setField(paymentService, "webhookSecret", "whsec_test");
         ReflectionTestUtils.setField(paymentService, "secretKey", "sk_test");
 
@@ -203,15 +212,16 @@ class PaymentServiceTest {
     // --- handleWebHook ---
 
     @Test
-    void handleWebHook_doesNothingOnInvalidSignature() {
+    void handleWebHook_rejectsInvalidSignatureWithoutTouchingPayments() {
         webhookStatic = mockStatic(Webhook.class);
         webhookStatic.when(() -> Webhook.constructEvent(anyString(), anyString(), anyString()))
                 .thenThrow(new SignatureVerificationException("bad signature", "sig"));
 
-        paymentService.handleWebHook("payload", "bad-sig");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> paymentService.handleWebHook("payload", "bad-sig"))
+                .isInstanceOf(InvalidWebhookSignatureException.class);
 
         verify(paymentRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 
     @Test
@@ -242,7 +252,7 @@ class PaymentServiceTest {
         verify(paymentRepository).save(payment);
 
         ArgumentCaptor<Map<String, Object>> payloadCaptor = ArgumentCaptor.forClass(Map.class);
-        verify(kafkaTemplate).send(eq("payment.completed"), eq("pay-1"), payloadCaptor.capture());
+        verify(outboxService).enqueue(eq("payment.completed"), eq("pay-1"), payloadCaptor.capture());
         assertThat(payloadCaptor.getValue()).containsEntry("email", "john@example.com");
         assertThat(payloadCaptor.getValue()).containsEntry("paymentId", "pay-1");
     }
@@ -268,7 +278,7 @@ class PaymentServiceTest {
         paymentService.handleWebHook("payload", "sig");
 
         verify(paymentRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 
     @Test
@@ -297,7 +307,7 @@ class PaymentServiceTest {
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getFailureReason()).isNotBlank();
-        verify(kafkaTemplate).send(eq("payment.failed"), eq("pay-1"), any());
+        verify(outboxService).enqueue(eq("payment.failed"), eq("pay-1"), any());
     }
 
     @Test
@@ -311,6 +321,54 @@ class PaymentServiceTest {
         paymentService.handleWebHook("payload", "sig");
 
         verify(paymentRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
+    }
+
+    private void stubStripeEvent(String type) {
+        webhookStatic = mockStatic(Webhook.class);
+        Event event = mock(Event.class);
+        when(event.getType()).thenReturn(type);
+        PaymentIntent stripeIntent = mock(PaymentIntent.class);
+        when(stripeIntent.getId()).thenReturn("pi_123");
+        EventDataObjectDeserializer deserializer = mock(EventDataObjectDeserializer.class);
+        when(deserializer.getObject()).thenReturn(Optional.of(stripeIntent));
+        when(event.getDataObjectDeserializer()).thenReturn(deserializer);
+        webhookStatic.when(() -> Webhook.constructEvent(anyString(), anyString(), anyString())).thenReturn(event);
+    }
+
+    @Test
+    void handleWebHook_stillCompletesPaymentAndQueuesEventWhenEmailLookupFails() {
+        stubStripeEvent("payment_intent.succeeded");
+        when(paymentRepository.findByStripePaymentIntentId("pi_123")).thenReturn(Optional.of(payment));
+        when(accountServiceClient.getAccount("123456789012")).thenThrow(new RuntimeException("account-service unavailable"));
+
+        paymentService.handleWebHook("payload", "sig");
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.COMPLETED);
+        ArgumentCaptor<Map<String, Object>> payloadCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(outboxService).enqueue(eq("payment.completed"), eq("pay-1"), payloadCaptor.capture());
+        assertThat(payloadCaptor.getValue()).containsEntry("email", null);
+    }
+
+    @Test
+    void handleWebHook_propagatesSaveFailureSoStripeRedelivers() {
+        stubStripeEvent("payment_intent.succeeded");
+        when(paymentRepository.findByStripePaymentIntentId("pi_123")).thenReturn(Optional.of(payment));
+        when(paymentRepository.save(any(Payment.class))).thenThrow(new RuntimeException("db connection lost"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> paymentService.handleWebHook("payload", "sig"))
+                .hasMessage("db connection lost");
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
+    }
+
+    @Test
+    void handleWebHook_acknowledgesUnknownPaymentIntentWithoutFailing() {
+        stubStripeEvent("payment_intent.succeeded");
+        when(paymentRepository.findByStripePaymentIntentId("pi_123")).thenReturn(Optional.empty());
+
+        paymentService.handleWebHook("payload", "sig");
+
+        verify(paymentRepository, never()).save(any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 }

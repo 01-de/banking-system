@@ -3,6 +3,7 @@ package com.banking.paymentservice.controller;
 import com.banking.paymentservice.dto.CreatePaymentRequest;
 import com.banking.paymentservice.dto.PaymentOrderResponse;
 import com.banking.paymentservice.dto.PaymentStatusResponse;
+import com.banking.paymentservice.service.InvalidWebhookSignatureException;
 import com.banking.paymentservice.service.PaymentService;
 import com.stripe.exception.StripeException;
 import jakarta.validation.Valid;
@@ -41,8 +42,17 @@ public class PaymentController {
 
     // Stripe webhook endpoint - requires the raw request body for signature verification, no user JWT
     @PostMapping("/webhook")
+    // Status codes matter here: Stripe redelivers on any non-2xx, so only answer 200 once the event is recorded.
     public ResponseEntity<String> handleWebHook(@RequestBody String payload, @RequestHeader("Stripe-Signature") String signature) {
-        paymentService.handleWebHook(payload, signature);
+        try {
+            paymentService.handleWebHook(payload, signature);
+        } catch (InvalidWebhookSignatureException e) {
+            log.warn("Rejected Stripe webhook: {}", e.getMessage());
+            return ResponseEntity.badRequest().body("Invalid signature");
+        } catch (Exception e) {
+            log.error("Stripe webhook processing failed - Stripe will retry", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Webhook processing failed");
+        }
         return ResponseEntity.ok("Webhook processed successfully");
     }
 

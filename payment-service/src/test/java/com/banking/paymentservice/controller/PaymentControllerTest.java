@@ -172,6 +172,32 @@ class PaymentControllerTest {
         verify(paymentService, never()).handleWebHook(any(), any());
     }
 
+    @Test
+    void handleWebHook_returns400WhenSignatureInvalid() throws Exception {
+        org.mockito.Mockito.doThrow(new com.banking.paymentservice.service.InvalidWebhookSignatureException("bad", null))
+                .when(paymentService).handleWebHook(any(), any());
+
+        mockMvc.perform(post("/api/v1/payments/webhook")
+                        .header("Stripe-Signature", "t=1,v1=forged")
+                        .contentType("application/json")
+                        .content("{}")
+                        .with(csrf()))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void handleWebHook_returns500WhenProcessingFailsSoStripeRetries() throws Exception {
+        org.mockito.Mockito.doThrow(new RuntimeException("db connection lost"))
+                .when(paymentService).handleWebHook(any(), any());
+
+        mockMvc.perform(post("/api/v1/payments/webhook")
+                        .header("Stripe-Signature", "t=1,v1=abc")
+                        .contentType("application/json")
+                        .content("{}")
+                        .with(csrf()))
+                .andExpect(status().isInternalServerError());
+    }
+
     private static org.springframework.test.web.servlet.request.RequestPostProcessor csrf() {
         return org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf();
     }
