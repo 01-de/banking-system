@@ -51,6 +51,9 @@ class FraudDetectionServiceTest {
 
     @BeforeEach
     void setUp() {
+        // Sends are now awaited, so the mock must return a completed future
+        org.mockito.Mockito.lenient().when(kafkaTemplate.send(org.mockito.ArgumentMatchers.anyString(), any(), any()))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
         ReflectionTestUtils.setField(fraudDetectionService, "maxTransactionPerMinute", 5);
         ReflectionTestUtils.setField(fraudDetectionService, "suspiciousAmountMultiplier", 3.0);
         ReflectionTestUtils.setField(fraudDetectionService, "maxBalancePercentage", 0.9);
@@ -149,5 +152,16 @@ class FraudDetectionServiceTest {
         verify(kafkaTemplate).send(eq("fraud.check.failed"), eq("txn-1"), eventCaptor.capture());
         assertThat(eventCaptor.getValue()).containsEntry("reason", "Account service unavailable");
         assertThat(eventCaptor.getValue()).containsEntry("senderAccountNumber", "123456789012");
+    }
+
+    @Test
+    void publishFraudCheckFailed_throwsWhenBrokerDoesNotAcknowledgeSoKafkaRedelivers() {
+        when(kafkaTemplate.send(eq("fraud.check.failed"), eq("txn-1"), any()))
+                .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(new RuntimeException("broker unreachable")));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> fraudDetectionService.publishFraudCheckFailed(
+                        Map.of("transactionId", "txn-1", "senderAccountNumber", "111111111111"), "boom"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasRootCauseMessage("broker unreachable");
     }
 }

@@ -16,7 +16,9 @@ import java.math.RoundingMode;
 import java.time.YearMonth;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @Slf4j
 @Service
@@ -27,6 +29,7 @@ public class FraudDetectionService {
     private static final String FRAUD_CHECK_CLEAN_RESULT_TOPIC = "fraud.check.clean";
     private static final String FRAUD_CHECK_FAILED_TOPIC = "fraud.check.failed";
     private static final String AVG_KEY_PREFIX = "fraud:avg_amount:";
+    private static final long SEND_TIMEOUT_SECONDS = 10;
     private final AccountServiceClient accountServiceClient;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final RedisTemplate<String, String> redisTemplate;
@@ -55,14 +58,14 @@ public class FraudDetectionService {
             verificationRequestEvent.put("senderAccountNumber", accountNumber);
             verificationRequestEvent.put("amount", amount);
             verificationRequestEvent.put("reason", result.getReason());
-            kafkaTemplate.send(VERIFICATION_REQUIRED_TOPIC, transactionId, verificationRequestEvent);
+            sendAndWait(VERIFICATION_REQUIRED_TOPIC, transactionId, verificationRequestEvent);
         } else {
             log.info("Transaction clean");
             Map<String, Object> transactionCleanEvent = new HashMap<>();
             transactionCleanEvent.put("transactionId", transactionId);
             transactionCleanEvent.put("isFraud", false);
             transactionCleanEvent.put("reason", null);
-            kafkaTemplate.send(FRAUD_CHECK_CLEAN_RESULT_TOPIC, transactionId, transactionCleanEvent);
+            sendAndWait(FRAUD_CHECK_CLEAN_RESULT_TOPIC, transactionId, transactionCleanEvent);
         }
 
     }
@@ -74,8 +77,22 @@ public class FraudDetectionService {
         failureEvent.put("transactionId", transactionId);
         failureEvent.put("senderAccountNumber", senderAccountNumber);
         failureEvent.put("reason", reason);
-        kafkaTemplate.send(FRAUD_CHECK_FAILED_TOPIC, transactionId, failureEvent);
+        sendAndWait(FRAUD_CHECK_FAILED_TOPIC, transactionId, failureEvent);
         log.info("Published fraud.check.failed for transaction: {} reason: {}", transactionId, reason);
+    }
+
+    // This service has no database to hold an outbox, so wait for the broker's ack instead of fire-and-forget.
+    // A failed result send throws: FraudDetectionEventConsumer then publishes fraud.check.failed (which refunds the
+    // transfer), and if that fails too the exception reaches Kafka's error handler and the record is redelivered.
+    private void sendAndWait(String topic, String key, Object payload) {
+        try {
+            kafkaTemplate.send(topic, key, payload).get(SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while publishing to " + topic, e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IllegalStateException("Failed to publish to " + topic + " for transaction " + key, e);
+        }
     }
 
     private FraudCheckResult performFraudChecks(String accountNumber, BigDecimal amount, BigDecimal senderBalance) {
