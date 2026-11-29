@@ -6,6 +6,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+
 @Service
 @Slf4j
 public class ServiceAuthService {
@@ -33,12 +36,21 @@ public class ServiceAuthService {
             default -> null;
         };
 
-        if (expectedSecret == null || !expectedSecret.equals(request.getServiceSecret())) {
+        if (!secretMatches(expectedSecret, request.getServiceSecret())) {
             log.warn("Rejected service-token request for unknown/invalid serviceId: {}", request.getServiceId());
             throw new IllegalArgumentException("Invalid service credentials");
         }
 
         String token = jwtService.issueServiceToken(request.getServiceId());
         return new ServiceTokenResponse(token, jwtService.serviceTokenTtlSeconds());
+    }
+
+    // Constant-time: String.equals returns at the first differing character, so response timing could leak how
+    // much of a guessed secret is right. Service IDs aren't secret, so an unknown ID may still fail fast.
+    private static boolean secretMatches(String expected, String provided) {
+        if (expected == null || provided == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8));
     }
 }

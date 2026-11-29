@@ -69,4 +69,21 @@ class ServiceAuthServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid service credentials");
     }
+
+    @Test
+    void issueServiceToken_throwsWhenSecretIsMissing() {
+        ServiceTokenRequest request = new ServiceTokenRequest("transaction-service", null);
+
+        assertThatThrownBy(() -> serviceAuthService.issueServiceToken(request))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid service credentials");
+    }
+
+    @Test
+    void issueServiceToken_rejectsSecretThatIsOnlyAPrefixOfTheRealOne() {
+        ServiceTokenRequest request = new ServiceTokenRequest("transaction-service", "txn-secre");
+
+        assertThatThrownBy(() -> serviceAuthService.issueServiceToken(request))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }
