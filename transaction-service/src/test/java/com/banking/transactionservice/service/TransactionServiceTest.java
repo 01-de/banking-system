@@ -9,6 +9,7 @@ import com.banking.transactionservice.entity.TransactionStatus;
 import com.banking.transactionservice.entity.TransactionType;
 import com.banking.transactionservice.event.TransactionCompletedEvent;
 import com.banking.transactionservice.event.TransactionInitiatedEvent;
+import com.banking.transactionservice.outbox.OutboxService;
 import com.banking.transactionservice.repository.TransactionRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,7 +20,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
@@ -34,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -52,7 +55,10 @@ class TransactionServiceTest {
     private AccountServiceClient accountServiceClient;
 
     @Mock
-    private KafkaTemplate<String, Object> kafkaTemplate;
+    private OutboxService outboxService;
+
+    @Mock
+    private TransactionTemplate transactionTemplate;
 
     @Mock
     private RedisTemplate<String, String> redisTemplate;
@@ -86,6 +92,14 @@ class TransactionServiceTest {
 
     @BeforeEach
     void setUp() {
+        // Run transaction callbacks inline; atomicity itself is covered by OutboxIntegrationTest against Postgres
+        org.mockito.Mockito.lenient().when(transactionTemplate.execute(any())).thenAnswer(invocation ->
+                invocation.<TransactionCallback<?>>getArgument(0).doInTransaction(null));
+        org.mockito.Mockito.lenient().doAnswer(invocation -> {
+            invocation.<java.util.function.Consumer<org.springframework.transaction.TransactionStatus>>getArgument(0).accept(null);
+            return null;
+        }).when(transactionTemplate).executeWithoutResult(any());
+
         transaction = new Transaction();
         transaction.setId("txn-1");
         transaction.setUserId(OWNER_USER_ID);
@@ -112,7 +126,7 @@ class TransactionServiceTest {
         assertThat(response.getSenderAccountNumber()).isEqualTo("111111111111");
 
         ArgumentCaptor<TransactionInitiatedEvent> eventCaptor = ArgumentCaptor.forClass(TransactionInitiatedEvent.class);
-        verify(kafkaTemplate).send(eq("transaction.initiated"), eventCaptor.capture());
+        verify(outboxService).enqueue(eq("transaction.initiated"), isNull(), eventCaptor.capture());
         assertThat(eventCaptor.getValue().getSenderAccountNumber()).isEqualTo("111111111111");
         assertThat(eventCaptor.getValue().getAmount()).isEqualByComparingTo("50.00");
     }
@@ -128,7 +142,7 @@ class TransactionServiceTest {
         assertThat(response.getId()).isEqualTo("txn-1");
         verify(accountServiceClient, never()).deductBalance(any(), any());
         verify(transactionRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 
     @Test
@@ -141,7 +155,7 @@ class TransactionServiceTest {
 
         verify(accountServiceClient, never()).deductBalance(any(), any());
         verify(transactionRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 
     @Test
@@ -169,7 +183,7 @@ class TransactionServiceTest {
 
         verify(accountServiceClient, never()).deductBalance(any(), any());
         verify(transactionRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(anyString(), any());
+        verify(outboxService, never()).enqueue(anyString(), any(), any());
     }
 
     @Test
@@ -209,6 +223,35 @@ class TransactionServiceTest {
 
         verify(accountServiceClient, never()).deductBalance(any(), any());
         verify(transactionRepository, never()).save(any());
+    }
+
+    @Test
+    void transfer_savesTransactionAndQueuesInitiatedEventInOneTransaction() {
+        TransferRequest request = new TransferRequest("111111111111", "222222222222", new BigDecimal("50.00"), "Rent", null);
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+        when(accountServiceClient.getAccount("222222222222")).thenReturn(accountResponse("222222222222", "user-2", "b@x.com"));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        transactionService.transfer(request, OWNER_USER_ID);
+
+        // Both writes happen inside the single execute() callback, so they commit or roll back together
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(transactionTemplate, transactionRepository, outboxService);
+        order.verify(transactionTemplate).execute(any());
+        order.verify(transactionRepository).save(any(Transaction.class));
+        order.verify(outboxService).enqueue(eq("transaction.initiated"), isNull(), any());
+    }
+
+    @Test
+    void transfer_propagatesOutboxFailureSoTheTransactionIsNotReportedAsStarted() {
+        TransferRequest request = new TransferRequest("111111111111", "222222222222", new BigDecimal("50.00"), "Rent", null);
+        when(accountServiceClient.getAccount("111111111111")).thenReturn(accountResponse("111111111111", OWNER_USER_ID, "a@x.com"));
+        when(accountServiceClient.getAccount("222222222222")).thenReturn(accountResponse("222222222222", "user-2", "b@x.com"));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        org.mockito.Mockito.doThrow(new RuntimeException("outbox insert failed"))
+                .when(outboxService).enqueue(eq("transaction.initiated"), any(), any());
+
+        assertThatThrownBy(() -> transactionService.transfer(request, OWNER_USER_ID))
+                .hasMessage("outbox insert failed");
     }
 
     // --- getTransactionById ---
@@ -297,7 +340,7 @@ class TransactionServiceTest {
         assertThat(response.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
         verify(redisTemplate).delete("verification:otp:txn-1");
         ArgumentCaptor<TransactionCompletedEvent> eventCaptor = ArgumentCaptor.forClass(TransactionCompletedEvent.class);
-        verify(kafkaTemplate).send(eq("transaction.completed"), eventCaptor.capture());
+        verify(outboxService).enqueue(eq("transaction.completed"), isNull(), eventCaptor.capture());
         assertThat(eventCaptor.getValue().getSenderEmail()).isEqualTo("sender@example.com");
     }
 
@@ -314,7 +357,7 @@ class TransactionServiceTest {
 
         assertThat(response.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
         verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
     }
 
     @Test
@@ -330,8 +373,8 @@ class TransactionServiceTest {
 
         assertThat(response.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
         verify(redisTemplate).delete("verification:otp:txn-1");
-        verify(kafkaTemplate).send(eq("fraud.detected"), eq("111111111111"), any());
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("fraud.detected"), eq("111111111111"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
         verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
     }
 
@@ -393,7 +436,7 @@ class TransactionServiceTest {
         transactionService.processCleanResult("txn-1");
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
-        verify(kafkaTemplate).send(eq("transaction.completed"), any());
+        verify(outboxService).enqueue(eq("transaction.completed"), isNull(), any());
     }
 
     @Test
@@ -404,7 +447,7 @@ class TransactionServiceTest {
         transactionService.processCleanResult("txn-1");
 
         verify(transactionRepository, never()).save(any());
-        verify(kafkaTemplate, never()).send(eq("transaction.completed"), any());
+        verify(outboxService, never()).enqueue(eq("transaction.completed"), any(), any());
     }
 
     @Test
@@ -418,7 +461,7 @@ class TransactionServiceTest {
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
         ArgumentCaptor<TransactionCompletedEvent> captor = ArgumentCaptor.forClass(TransactionCompletedEvent.class);
-        verify(kafkaTemplate).send(eq("transaction.completed"), captor.capture());
+        verify(outboxService).enqueue(eq("transaction.completed"), isNull(), captor.capture());
         assertThat(captor.getValue().getReceiverAccountNumber()).isEqualTo("222222222222");
         assertThat(captor.getValue().getSenderEmail()).isNull();
         assertThat(captor.getValue().getReceiverEmail()).isNull();
@@ -436,7 +479,7 @@ class TransactionServiceTest {
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
         verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
     }
 
     @Test
@@ -466,7 +509,7 @@ class TransactionServiceTest {
 
         verify(accountServiceClient, times(2)).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
     }
 
     @Test
@@ -479,7 +522,7 @@ class TransactionServiceTest {
 
         verify(accountServiceClient).creditBalance("111111111111", new BigDecimal("100.00"), "refund:txn-1");
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
     }
 
     // --- handleOtpExpired ---
@@ -494,7 +537,7 @@ class TransactionServiceTest {
         transactionService.handleOtpExpired("txn-1");
 
         assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FLAGGED);
-        verify(kafkaTemplate).send(eq("transaction.refunded"), any());
+        verify(outboxService).enqueue(eq("transaction.refunded"), isNull(), any());
     }
 
     @Test

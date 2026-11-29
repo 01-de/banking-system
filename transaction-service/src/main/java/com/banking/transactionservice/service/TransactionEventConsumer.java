@@ -17,7 +17,9 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 //Consume verification.required
 //Generate OTP and ask user to verify
@@ -32,6 +34,7 @@ public class TransactionEventConsumer {
     private final RedisTemplate<String, String> redisTemplate;
     private final AccountServiceClient accountServiceClient;
     private static final long OTP_EXPIRY_MINUTES = 5;
+    private static final long OTP_SEND_TIMEOUT_SECONDS = 10;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private static final String TRANSACTION_OTP_TOPIC = "transaction.otp.generated";
 
@@ -91,7 +94,16 @@ public class TransactionEventConsumer {
         otpEvent.put("otp", otp);
         otpEvent.put("amount", payload.get("amount"));
         otpEvent.put("email", senderAccount.getEmail());
-        kafkaTemplate.send(TRANSACTION_OTP_TOPIC, transactionId, otpEvent);
+        // Sent directly rather than via the outbox so OTPs are never stored in the database. Waiting for the broker's
+        // ack makes a failed send throw: the error handler retries, and the handler resumes and re-sends the same OTP.
+        try {
+            kafkaTemplate.send(TRANSACTION_OTP_TOPIC, transactionId, otpEvent).get(OTP_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while sending OTP for transaction " + transactionId, e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IllegalStateException("Failed to send OTP for transaction " + transactionId, e);
+        }
     }
 
     @KafkaListener(topics = "fraud.check.clean")

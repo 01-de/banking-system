@@ -58,6 +58,8 @@ class TransactionEventConsumerTest {
 
     @BeforeEach
     void setUp() {
+        org.mockito.Mockito.lenient().when(kafkaTemplate.send(anyString(), any(), any()))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
         transaction = new Transaction();
         transaction.setId("txn-1");
         transaction.setStatus(TransactionStatus.PROCESSING);
@@ -221,5 +223,21 @@ class TransactionEventConsumerTest {
 
         assertThatThrownBy(() -> consumer.consumeFraudCheckFailed(Map.of("transactionId", "txn-1", "reason", "suspicious")))
                 .hasMessage("account-service unavailable");
+    }
+
+    @Test
+    void consumeVerificationRequired_throwsWhenOtpSendIsNotAcknowledgedSoKafkaRetries() {
+        when(transactionRepository.findById("txn-1")).thenReturn(Optional.of(transaction));
+        when(transactionRepository.save(any(Transaction.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.setIfAbsent(eq("verification:otp:txn-1"), anyString(), eq(5L), eq(TimeUnit.MINUTES))).thenReturn(true);
+        stubSenderEmail();
+        when(kafkaTemplate.send(anyString(), any(), any()))
+                .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(new RuntimeException("broker unreachable")));
+
+        assertThatThrownBy(() -> consumer.consumeVerificationRequired(verificationPayload()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Failed to send OTP")
+                .hasRootCauseMessage("broker unreachable");
     }
 }

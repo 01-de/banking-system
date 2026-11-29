@@ -9,18 +9,19 @@ import com.banking.transactionservice.entity.TransactionStatus;
 import com.banking.transactionservice.entity.TransactionType;
 import com.banking.transactionservice.event.TransactionCompletedEvent;
 import com.banking.transactionservice.event.TransactionInitiatedEvent;
+import com.banking.transactionservice.outbox.OutboxService;
 import com.banking.transactionservice.repository.TransactionRepository;
 import lombok.AllArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -40,7 +41,10 @@ import java.util.stream.Collectors;
 public class TransactionService {
     private final TransactionRepository transactionRepository;
     private final AccountServiceClient accountServiceClient;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    // Events are written to the outbox in the same DB transaction as the state change they describe, and relayed
+    // to Kafka by OutboxPublisher - so a state change can never commit while its event is lost.
+    private final OutboxService outboxService;
+    private final TransactionTemplate transactionTemplate;
     private final RedisTemplate<String, String> redisTemplate;
 
 
@@ -80,18 +84,18 @@ public class TransactionService {
         transaction.setDescription(request.getDescription());
         transaction.setReferenceNumber(UUID.randomUUID().toString());
         transaction.setIdempotencyKey(request.getIdempotencyKey());
-        Transaction saved = transactionRepository.save(transaction);
-        log.info("Transaction saved as PROCESSING: {}", saved.getId());
-
-        TransactionInitiatedEvent event = new TransactionInitiatedEvent();
-        event.setTransactionId(saved.getId());
-        event.setSenderAccountNumber(saved.getSenderAccountNumber());
-        event.setReceiverAccountNumber(saved.getReceiverAccountNumber());
-        event.setAmount(saved.getAmount());
-        event.setDescription(saved.getDescription());
-
-        kafkaTemplate.send(TRANSACTION_INITIATED_TOPIC, event);
-        log.info("SAGA STEP 2 - TransactionInitiatedEvent published: {}", saved.getId());
+        Transaction saved = transactionTemplate.execute(status -> {
+            Transaction persisted = transactionRepository.save(transaction);
+            TransactionInitiatedEvent event = new TransactionInitiatedEvent();
+            event.setTransactionId(persisted.getId());
+            event.setSenderAccountNumber(persisted.getSenderAccountNumber());
+            event.setReceiverAccountNumber(persisted.getReceiverAccountNumber());
+            event.setAmount(persisted.getAmount());
+            event.setDescription(persisted.getDescription());
+            outboxService.enqueue(TRANSACTION_INITIATED_TOPIC, null, event);
+            return persisted;
+        });
+        log.info("SAGA STEP 2 - Transaction saved as PROCESSING and TransactionInitiatedEvent queued: {}", saved.getId());
         return mapToResponse(saved);
     }
 
@@ -242,18 +246,21 @@ public class TransactionService {
         // Credit money back to sender synchronously
         // Idempotent per transaction: a retry after a later failure must not refund twice
         accountServiceClient.creditBalance(transaction.getSenderAccountNumber(), transaction.getAmount(), "refund:" + transaction.getId());
-        transaction.setStatus(TransactionStatus.FLAGGED);
-        transaction.setDescription(reason + " - SAGA COMPENSATION executed, amount refunded at " + LocalDateTime.now());
-        transactionRepository.save(transaction);
 
-        // Publish refund event to Notification service with alert
+        // Refund notification for notification-service
         Map<String, Object> refundEvent = new HashMap<>();
         refundEvent.put("transactionId", transaction.getId());
         refundEvent.put("senderAccountNumber", transaction.getSenderAccountNumber());
         refundEvent.put("amount", transaction.getAmount());
         refundEvent.put("reason", reason);
         refundEvent.put("email", lookupEmailForNotification(transaction.getSenderAccountNumber()));
-        kafkaTemplate.send(TRANSACTION_REFUNDED_TOPIC, refundEvent);
+
+        transaction.setStatus(TransactionStatus.FLAGGED);
+        transaction.setDescription(reason + " - SAGA COMPENSATION executed, amount refunded at " + LocalDateTime.now());
+        transactionTemplate.executeWithoutResult(status -> {
+            transactionRepository.save(transaction);
+            outboxService.enqueue(TRANSACTION_REFUNDED_TOPIC, null, refundEvent);
+        });
         log.info("SAGA COMPENSATION COMPLETE: {} refunded to {}", transaction.getAmount(), transaction.getSenderAccountNumber());
     }
 
@@ -265,14 +272,13 @@ public class TransactionService {
         fraudEvent.put("amount", transaction.getAmount());
         fraudEvent.put("reason", reason);
         fraudEvent.put("email", lookupEmailForNotification(transaction.getSenderAccountNumber()));
-        kafkaTemplate.send(TRANSACTION_FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent);
-        log.warn("fraud.detected published - account: {} will be blocked", transaction.getSenderAccountNumber());
+        // Committed on its own, before the refund: the block must happen even if the refund below fails
+        transactionTemplate.executeWithoutResult(status ->
+                outboxService.enqueue(TRANSACTION_FRAUD_DETECTED_TOPIC, transaction.getSenderAccountNumber(), fraudEvent));
+        log.warn("fraud.detected queued - account: {} will be blocked", transaction.getSenderAccountNumber());
 
-        // SAGA COMPENSATION refund amount ro sender
-
+        // SAGA COMPENSATION refund amount to sender
         compensateTransaction(transaction, reason);
-
-
     }
 
     private void completeTransaction(Transaction transaction) {
@@ -284,13 +290,14 @@ public class TransactionService {
 
         transaction.setStatus(TransactionStatus.COMPLETED);
         transaction.setCompletedAt(LocalDateTime.now());
-        transactionRepository.save(transaction);
-
         TransactionCompletedEvent completedEvent = new TransactionCompletedEvent(transaction.getId(), transaction.getSenderAccountNumber(), transaction.getReceiverAccountNumber(), transaction.getAmount(), transaction.getDescription(), senderEmail, receiverEmail);
-        kafkaTemplate.send(TRANSACTION_COMPLETED_TOPIC, completedEvent);
+        // COMPLETED and the event that credits the receiver commit together - neither can exist without the other
+        transactionTemplate.executeWithoutResult(status -> {
+            transactionRepository.save(transaction);
+            outboxService.enqueue(TRANSACTION_COMPLETED_TOPIC, null, completedEvent);
+        });
 
         log.info("SAGA COMPLETED transaction: {}", transaction.getId());
-
     }
 
     // Email is only needed for notifications; notification-service skips events without one. Never let a failed
